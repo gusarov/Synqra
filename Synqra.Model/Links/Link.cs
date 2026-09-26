@@ -48,6 +48,13 @@ public abstract partial class Link : IComponent
 	/// <summary>Whether the two ends are interchangeable, so the store owns the link on the lower id (docs/model.md §4).</summary>
 	internal abstract bool IsUndirected { get; }
 
+	/// <summary>
+	/// Part of <see cref="StructuralKey"/>: two links of one type between the same endpoints are the same
+	/// link unless this differs. A link type whose instances carry a kind returns it here.
+	/// </summary>
+	[JsonIgnore]
+	protected virtual Guid KeyQualifier => Guid.Empty;
+
 	/// <summary>Resolve an endpoint id to its model object through the attached store, or null.</summary>
 	protected object? ResolveEndpoint(System.Guid id)
 	{

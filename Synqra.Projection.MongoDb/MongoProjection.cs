@@ -1948,7 +1948,7 @@ public sealed partial class MongoProjection : IObjectStore, IProjection, ILinkIn
 
 		foreach (var doc in FindDocuments(Components, Builders<BsonDocument>.Filter.And(StreamFilter, BuildLinkTypeFilter(linkType), endpointFilter)))
 		{
-			// StructuralKey only depends on SourceId/TargetId/type, all already on the raw document,
+			// StructuralKey depends on SourceId/TargetId/type and the link's own qualifier fields, all on the raw document,
 			// so a bare FromDocument (no Attach) is enough just to evaluate it — LoadLink is reserved
 			// for the actual match, which is what callers keep and navigate from.
 			var candidate = (Link)FromDocument(doc);
