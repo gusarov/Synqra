@@ -12,7 +12,7 @@ public abstract class DirectedLink<TSource, TTarget> : Link<TSource, TTarget>
 	where TTarget : class
 {
 	[JsonIgnore]
-	internal override LinkKey StructuralKey => LinkKey.Directed(GetType(), SourceId, TargetId);
+	internal override LinkKey StructuralKey => LinkKey.Directed(GetType(), SourceId, TargetId, KeyQualifier);
 
 	internal override bool IsUndirected => false;
 }
