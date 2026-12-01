@@ -79,7 +79,8 @@ public class BlobAppendStorage<T, TKey> : IAppendStorage<T, TKey>, IClearableApp
 		var read = 0;
 		var deserialized = 0;
 		long deserializing = 0;
-		await foreach (var (key, blob) in _blobStorage.EnumerateBlobsAsync(from, cancellationToken))
+		var (partition, after) = RangeOf(from);
+		await foreach (var (key, blob) in _blobStorage.EnumerateBlobsAsync(partition, after, cancellationToken))
 		{
 			read++;
 			if (TryGetAttachedObject(key, out var attached))
@@ -100,6 +101,17 @@ public class BlobAppendStorage<T, TKey> : IAppendStorage<T, TKey>, IClearableApp
 		{
 			EmergencyLog.Default.Stage($"append storage {typeof(T).Name}: {read} read, {deserialized} deserialized in {Stopwatch.GetElapsedTime(0, deserializing).TotalMilliseconds:F0} ms");
 		}
+	}
+
+	// A two-part from reads its first GUID's partition, after from when its second part is set; any other from is a cursor.
+	private (Guid? Partition, TKey? After) RangeOf(TKey? from)
+	{
+		(Guid? Partition, TKey? After) range = (null, from);
+		if (from is ValueTuple<Guid, Guid> pair && pair != default)
+		{
+			range = (pair.Item1, pair.Item2 == Guid.Empty ? default : from);
+		}
+		return range;
 	}
 
 	public Task FlushAsync(CancellationToken cancellationToken = default)

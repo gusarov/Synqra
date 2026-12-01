@@ -74,9 +74,9 @@ public class SqliteBlobStorage<TKey> : IBlobStorage<TKey>
 		return ValueTask.CompletedTask;
 	}
 
-	public async IAsyncEnumerable<TKey> EnumerateKeysAsync(TKey? from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+	public async IAsyncEnumerable<TKey> EnumerateKeysAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
-		using var cmd = CreateRangeCommand("id", from);
+		using var cmd = CreateRangeCommand("id", partition, after);
 		using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken);
 		while (await reader.ReadAsync(cancellationToken))
 		{
@@ -85,9 +85,9 @@ public class SqliteBlobStorage<TKey> : IBlobStorage<TKey>
 		}
 	}
 
-	public async IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(TKey? from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+	public async IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
-		using var cmd = CreateRangeCommand("id, data", from);
+		using var cmd = CreateRangeCommand("id, data", partition, after);
 		using var reader = await cmd.ExecuteReaderAsync(CommandBehavior.SequentialAccess, cancellationToken);
 		while (await reader.ReadAsync(cancellationToken))
 		{
@@ -97,14 +97,19 @@ public class SqliteBlobStorage<TKey> : IBlobStorage<TKey>
 		}
 	}
 
-	// Selects the columns of this store's rows after from (all of them when it is default), in key order.
-	private SqliteCommand CreateRangeCommand(string columns, TKey? from)
+	// Selects the columns of this store's rows after the cursor (all of them when it is default), in key order. Single-GUID keys have no partition.
+	private SqliteCommand CreateRangeCommand(string columns, Guid? partition, TKey? after)
 	{
-		var cmd = _connection.CreateCommand();
-		if (from is not null && !Equals(from, default(TKey)))
+		if (partition is not null)
 		{
-			cmd.CommandText = $"SELECT {columns} FROM blobs WHERE store_name = @store_name AND id > @from ORDER BY id";
-			cmd.Parameters.AddWithValue("@from", EncodeKey(from));
+			throw new NotSupportedException($"{GetType().Name} keys are single GUIDs: they have no partition.");
+		}
+
+		var cmd = _connection.CreateCommand();
+		if (after is not null && !Equals(after, default(TKey)))
+		{
+			cmd.CommandText = $"SELECT {columns} FROM blobs WHERE store_name = @store_name AND id > @after ORDER BY id";
+			cmd.Parameters.AddWithValue("@after", EncodeKey(after));
 		}
 		else
 		{

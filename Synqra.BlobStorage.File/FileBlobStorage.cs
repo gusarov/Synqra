@@ -88,9 +88,9 @@ public class FileBlobStorage<TKey> : IBlobStorage<TKey>
 		return ValueTask.CompletedTask;
 	}
 
-	public async IAsyncEnumerable<TKey> EnumerateKeysAsync(TKey? from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+	public async IAsyncEnumerable<TKey> EnumerateKeysAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
-		foreach (var (keyHex, _) in EnumerateFilesFrom(from, cancellationToken))
+		foreach (var (keyHex, _) in EnumerateFilesIn(partition, after, cancellationToken))
 		{
 			yield return _getKeyFromPath(keyHex);
 		}
@@ -98,39 +98,34 @@ public class FileBlobStorage<TKey> : IBlobStorage<TKey>
 		await Task.CompletedTask;
 	}
 
-	public async IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(TKey? from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+	public async IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
-		foreach (var (keyHex, fileInfo) in EnumerateFilesFrom(from, cancellationToken))
+		foreach (var (keyHex, fileInfo) in EnumerateFilesIn(partition, after, cancellationToken))
 		{
 			var blob = await System.IO.File.ReadAllBytesAsync(fileInfo.FullName, cancellationToken);
 			yield return (_getKeyFromPath(keyHex), blob);
 		}
 	}
 
-	// The files whose keys follow from, in key order, until cancelled.
-	private IEnumerable<(string KeyHex, FileInfo File)> EnumerateFilesFrom(TKey? from, CancellationToken cancellationToken)
+	// The files of the partition (of the store when null) whose keys follow after, in key order, until cancelled.
+	private IEnumerable<(string KeyHex, FileInfo File)> EnumerateFilesIn(Guid? partition, TKey? after, CancellationToken cancellationToken)
 	{
-		var rootInfo = new DirectoryInfo(_folderPath);
+		if (partition is not null && typeof(TKey) != typeof((Guid, Guid)))
+		{
+			throw new NotSupportedException($"{GetType().Name} keys of {typeof(TKey).Name} have no partition; only (Guid, Guid) keys do.");
+		}
+
+		// A partition's keys all live under its own folder: the walk never leaves it.
+		var partitionHex = partition?.ToString("N");
+		var rootInfo = new DirectoryInfo(partitionHex is null ? _folderPath : Path.Combine(_folderPath, GetFileNameForRec(partitionHex)));
 		if (rootInfo.Exists)
 		{
-			// A full key is a cursor (strictly after it); a composite key with an empty tail is a prefix (everything under it).
-			string? fromKey = null;
-			var prefix = false;
-			if (from != null && !Equals(from, default(TKey)))
-			{
-				fromKey = _getPathFromKey(from);
-				if (fromKey.Length == 64 && fromKey.TrimEnd('0').Length <= 32)
-				{
-					fromKey = fromKey[..32];
-					prefix = true;
-				}
-			}
-
+			var afterHex = after is null || Equals(after, default(TKey)) ? null : _getPathFromKey(after);
 			foreach (var fileInfo in EnumerateFilesRecursive(rootInfo).TakeWhile(_ => !cancellationToken.IsCancellationRequested))
 			{
 				var keyHex = GetKeyHexFromPath(fileInfo.FullName);
-				var admitted = fromKey is null
-					|| (prefix ? keyHex.StartsWith(fromKey, StringComparison.Ordinal) : string.CompareOrdinal(keyHex, fromKey) > 0);
+				var admitted = (partitionHex is null || keyHex.StartsWith(partitionHex, StringComparison.OrdinalIgnoreCase))
+					&& (afterHex is null || string.CompareOrdinal(keyHex, afterHex) > 0);
 				if (admitted)
 				{
 					yield return (keyHex, fileInfo);

@@ -116,44 +116,33 @@ internal class IndexedDbBlobStorage<TKey> :
 		await _indexedDbInterop.DeleteAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key));
 	}
 
-	public async IAsyncEnumerable<TKey> EnumerateKeysAsync(TKey? from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+	public async IAsyncEnumerable<TKey> EnumerateKeysAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
 		await _initTask.Value;
-		var currentFrom = from is null || Equals(from, default(TKey))
-			? null
-			: _getKeyFromItem(from);
-		var fromExclusive = true; // a cursor names a key the caller holds; every later page continues after its last key the same way
+		var partitionText = PartitionTextOf(partition);
+		var (currentFrom, fromExclusive) = StartOf(partitionText, after);
 		const int pageSize = 1024;
-
-		while (true)
+		var more = true;
+		while (more && !cancellationToken.IsCancellationRequested)
 		{
-			if (cancellationToken.IsCancellationRequested)
-			{
-				yield break;
-			}
-
 			var page = (await _indexedDbInterop.GetKeysAsync(_databaseName, _options.ObjectStoreName, _storeName, currentFrom, fromExclusive, pageSize)).ToArray();
-			if (page.Length == 0)
+			var count = 0;
+			foreach (var keyText in page.TakeWhile(x => partitionText is null || x.StartsWith(partitionText, StringComparison.Ordinal)))
 			{
-				yield break;
-			}
-
-			foreach (var keyText in page)
-			{
+				count++;
+				currentFrom = keyText;
 				yield return _getKeyFromText(keyText);
 			}
-
-			currentFrom = page[^1];
-			fromExclusive = true;
+			fromExclusive = true; // every later page continues after its last key
+			more = count > 0 && count == page.Length;
 		}
 	}
 
-	public async IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(TKey? from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+	public async IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
 		await _initTask.Value;
-		var currentFrom = from is null || Equals(from, default(TKey))
-			? null
-			: _getKeyFromItem(from);
+		var partitionText = PartitionTextOf(partition);
+		var (currentFrom, fromExclusive) = StartOf(partitionText, after);
 		const int pageSize = 512;
 		var more = true;
 		var pages = 0;
@@ -163,24 +152,49 @@ internal class IndexedDbBlobStorage<TKey> :
 		while (more && !cancellationToken.IsCancellationRequested)
 		{
 			var asked = Stopwatch.GetTimestamp();
-			var packed = await _indexedDbInterop.GetBlobsPageAsync(_databaseName, _options.ObjectStoreName, _storeName, currentFrom, fromExclusive: currentFrom is not null, pageSize);
+			var packed = await _indexedDbInterop.GetBlobsPageAsync(_databaseName, _options.ObjectStoreName, _storeName, currentFrom, fromExclusive, pageSize);
 			waited += Stopwatch.GetTimestamp() - asked;
 			pages++;
 			bytes += packed.Length;
 			var count = 0;
+			var inPartition = true;
 			foreach (var (keyText, blob) in Unpack(packed))
 			{
-				count++;
-				currentFrom = keyText;
-				yield return (_getKeyFromText(keyText), blob);
+				inPartition = inPartition && (partitionText is null || keyText.StartsWith(partitionText, StringComparison.Ordinal));
+				if (inPartition)
+				{
+					count++;
+					currentFrom = keyText;
+					yield return (_getKeyFromText(keyText), blob);
+				}
 			}
 			records += count;
-			more = count == pageSize;
+			fromExclusive = true;
+			more = inPartition && count == pageSize;
 		}
 		if (EmergencyLog.Default.IsStaging())
 		{
 			EmergencyLog.Default.Stage($"indexeddb {_storeName}: {records} records, {pages} pages, {bytes / 1024} KB, waited {Stopwatch.GetElapsedTime(0, waited).TotalMilliseconds:F0} ms");
 		}
+	}
+
+	/// <summary>The key text every key of the partition starts with; null for the whole store.</summary>
+	string? PartitionTextOf(Guid? partition)
+	{
+		if (partition is not null && typeof(TKey) != typeof((Guid, Guid)))
+		{
+			throw new NotSupportedException($"{GetType().Name} keys of {typeof(TKey).Name} have no partition; only (Guid, Guid) keys do.");
+		}
+		return partition?.ToString("N");
+	}
+
+	/// <summary>Where a read starts: after the cursor when it lies past the partition's start, else at the partition's start (inclusive), else at the store's.</summary>
+	(string? From, bool Exclusive) StartOf(string? partitionText, TKey? after)
+	{
+		var afterText = after is null || Equals(after, default(TKey)) ? null : _getKeyFromItem(after);
+		return afterText is not null && (partitionText is null || string.CompareOrdinal(afterText, partitionText) > 0)
+			? (afterText, true)
+			: (partitionText, false);
 	}
 
 	/// <summary>The records of one getBlobsPage buffer.</summary>
