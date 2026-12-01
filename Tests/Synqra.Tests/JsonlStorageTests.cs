@@ -104,8 +104,8 @@ public class TestsAppendStorageFile : AppendStorageTests
 		await blobStorage.WriteBlobAsync("bob", new byte[] { 2 });
 
 		var all = blobStorage.EnumerateBlobsAsync().ToBlockingEnumerable().ToList();
-		var afterAlice = blobStorage.EnumerateBlobsAsync("alice").ToBlockingEnumerable().ToList();
-		var keysAfterAlice = blobStorage.EnumerateKeysAsync("alice").ToBlockingEnumerable().ToList();
+		var afterAlice = blobStorage.EnumerateBlobsAsync(after: "alice").ToBlockingEnumerable().ToList();
+		var keysAfterAlice = blobStorage.EnumerateKeysAsync(after: "alice").ToBlockingEnumerable().ToList();
 
 		await Assert.That(string.Join(",", all.Select(x => $"{x.Key}={x.Blob[0]}"))).IsEqualTo("alice=1,bob=2,carol=3");
 		await Assert.That(string.Join(",", afterAlice.Select(x => $"{x.Key}={x.Blob[0]}"))).IsEqualTo("bob=2,carol=3"); // from is exclusive

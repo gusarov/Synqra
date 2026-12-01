@@ -187,12 +187,12 @@ public class SharedBrowserLogTests : TestsStateManagement
 			return outcome;
 		}
 
-		public async IAsyncEnumerable<(Guid Stream, Guid Sequence)> EnumerateKeysAsync((Guid Stream, Guid Sequence) from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+		public async IAsyncEnumerable<(Guid Stream, Guid Sequence)> EnumerateKeysAsync(Guid? partition = null, (Guid Stream, Guid Sequence) after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 		{
 			List<(Guid Stream, Guid Sequence)> keys;
 			lock (_blobs)
 			{
-				keys = [.. _blobs.Keys.Where(k => from == default || _blobs.Comparer.Compare(k, from) > 0)];
+				keys = [.. _blobs.Keys.Where(k => Admits(k, partition, after))];
 			}
 			foreach (var key in keys)
 			{
@@ -201,12 +201,12 @@ public class SharedBrowserLogTests : TestsStateManagement
 			}
 		}
 
-		public async IAsyncEnumerable<((Guid Stream, Guid Sequence) Key, byte[] Blob)> EnumerateBlobsAsync((Guid Stream, Guid Sequence) from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+		public async IAsyncEnumerable<((Guid Stream, Guid Sequence) Key, byte[] Blob)> EnumerateBlobsAsync(Guid? partition = null, (Guid Stream, Guid Sequence) after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 		{
 			List<KeyValuePair<(Guid Stream, Guid Sequence), byte[]>> records;
 			lock (_blobs)
 			{
-				records = [.. _blobs.Where(r => from == default || _blobs.Comparer.Compare(r.Key, from) > 0)];
+				records = [.. _blobs.Where(r => Admits(r.Key, partition, after))];
 			}
 			foreach (var record in records)
 			{
@@ -214,6 +214,10 @@ public class SharedBrowserLogTests : TestsStateManagement
 				yield return (record.Key, record.Value);
 			}
 		}
+
+		// In the partition (any, when null) and strictly after the cursor (anywhere, when default).
+		bool Admits((Guid Stream, Guid Sequence) key, Guid? partition, (Guid Stream, Guid Sequence) after)
+			=> (partition is null || key.Stream == partition) && (after == default || _blobs.Comparer.Compare(key, after) > 0);
 
 		public ValueTask<byte[]> ReadBlobAsync((Guid Stream, Guid Sequence) key, CancellationToken cancellationToken = default)
 		{

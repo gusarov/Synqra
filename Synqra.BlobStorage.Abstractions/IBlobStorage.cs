@@ -8,21 +8,23 @@ public interface IBlobStorage<TKey> : IDisposable, IAsyncDisposable
 	where TKey : notnull, IComparable<TKey>
 {
 	/// <summary>
-	/// Every key in key order. A full <paramref name="from"/> key is a cursor: the read starts strictly after it;
-	/// default reads everything. A composite key with an empty tail starts at the first key under that prefix; only
-	/// some storages (File) stop at the prefix's end, the others run on into later prefixes.
+	/// Every key in key order. A null <paramref name="partition"/> reads the whole store; a partition reads only the keys
+	/// whose first part is that GUID and stops at the partition's end. A storage whose keys have no partition (single-GUID
+	/// keys) throws <see cref="NotSupportedException"/> for a partition. <paramref name="after"/> is a cursor: the read
+	/// starts strictly after that key; default starts at the beginning of the partition, or of the store. No key is ever
+	/// read as a prefix.
 	/// </summary>
-	IAsyncEnumerable<TKey> EnumerateKeysAsync(TKey? from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default);
+	IAsyncEnumerable<TKey> EnumerateKeysAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default);
 
 	ValueTask<byte[]> ReadBlobAsync(TKey key, CancellationToken cancellationToken = default);
 	ValueTask WriteBlobAsync(TKey key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default);
 	ValueTask DeleteBlobAsync(TKey key, CancellationToken cancellationToken = default);
 
 	/// <summary>
-	/// Every key with its blob, in key order. <paramref name="from"/> reads as it does in <see cref="EnumerateKeysAsync"/>:
-	/// a full key is a cursor (strictly after it), default reads everything.
+	/// Every key with its blob, in key order. <paramref name="partition"/> and <paramref name="after"/> read as they do in
+	/// <see cref="EnumerateKeysAsync"/>.
 	/// </summary>
-	IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(TKey? from = default, [EnumeratorCancellation] CancellationToken cancellationToken = default);
+	IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default);
 
 	bool SupportsSyncOperations
 #if NETCOREAPP3_0_OR_GREATER || NETSTANDARD2_1_OR_GREATER

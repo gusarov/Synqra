@@ -266,7 +266,7 @@ public class SqliteStorageTests : BaseTest
 		await blobStorage.WriteBlobAsync(id2, new byte[] { 2 });
 
 		var all = blobStorage.EnumerateBlobsAsync().ToBlockingEnumerable().ToList();
-		var afterFirst = blobStorage.EnumerateBlobsAsync(id1).ToBlockingEnumerable().ToList();
+		var afterFirst = blobStorage.EnumerateBlobsAsync(after: id1).ToBlockingEnumerable().ToList();
 
 		await Assert.That(all.Select(x => x.Key).ToList()).IsEquivalentTo([id1, id2, id3]);
 		await Assert.That(string.Join(",", all.Select(x => x.Blob[0]))).IsEqualTo("1,2,3"); // key order, each key with its own blob
