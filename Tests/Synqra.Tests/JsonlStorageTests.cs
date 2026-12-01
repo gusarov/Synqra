@@ -50,6 +50,9 @@ public class TestsAppendStorageJson : AppendStorageTests
 		// HostBuilder.AddAppendStorageFile<StorableModel, (Guid, Guid)>(x => (, x.Key), x => x, x => x);
 		Configuration["Storage:JsonLinesStorage:FileName"] = _file;
 	}
+
+	// JsonLines reads IAppendStorage's from itself: a cursor still runs on into later collections.
+	protected override bool CursorStaysInCollection => false;
 }
 
 [InheritsTests]
@@ -117,6 +120,9 @@ public class TestsAppendStorageFile : AppendStorageTests
 public abstract class AppendStorageTests : BaseTest
 //where T //: IIdentifiable<TKey>
 {
+	/// <summary>A two-part cursor reads within its collection (blob storages); otherwise it runs on to the store's end.</summary>
+	protected virtual bool CursorStaysInCollection => true;
+
 	// class
 	protected override void Register(IHostApplicationBuilder hostApplicationBuilder)
 	{
@@ -420,8 +426,9 @@ public abstract class AppendStorageTests : BaseTest
 		{
 			EmergencyLog.Default.LogDebug($"AfterCursor: {item.CollectionId} {item.ObjectId} {item.Blob}");
 		}
-		// A full key is a cursor within its collection (point lookups are GetAsync, above): item2 is the collection's last, item3 is another's.
-		await Assert.That(afterCursor).IsEmpty();
+		// A full key is a cursor (point lookups are GetAsync, above): item2 is its collection's last, item3 is another collection's.
+		var expected = CursorStaysInCollection ? "" : ((MyPocoTask)item3.Blob).Subject;
+		await Assert.That(string.Join(",", afterCursor.Select(x => ((MyPocoTask)x.Blob).Subject))).IsEqualTo(expected);
 	}
 }
 
