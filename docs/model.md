@@ -616,8 +616,10 @@ gap is expected.
 - **An event log is an append storage keyed by `(StreamId, SequenceId)`.** `IEventLog : IAppendStorage<Event, (Guid Stream,
   Guid Sequence)>`; the sequence is the event's position in THAT log and the log stamps it on append, so a key always means
   order, never identity (EventId is the identity everywhere and a unique field for dedup). A stream is a key prefix:
-  `ReadStreamAsync(stream, after)` reads `(stream, after)` strictly after the cursor (`IAppendStorage` reads from a cursor
-  exclusively; a composite key with an empty tail is a prefix) and stops at the first event of another stream. One log, one
+  `ReadStreamAsync(stream, after)` reads `(stream, after)` strictly after the cursor and stops at the first event of another
+  stream. `IBlobStorage` reads a partition (a key's first GUID, stopping at its end) and a cursor (strictly after a key),
+  never a prefix key; `BlobAppendStorage` reads `IAppendStorage`'s two-part `from` as partition = its first GUID, after =
+  `from` when its second part is set. One log, one
   clock: an event's stamp from another log is never kept — the endpoint clears an inbound event's stamp, a client log
   overwrites the server's.
   - **Server log (`ServerEventLog`): commit order.** A client proposes its EventId as the sequence; the stream's

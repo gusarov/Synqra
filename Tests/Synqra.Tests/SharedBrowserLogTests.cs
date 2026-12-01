@@ -109,6 +109,26 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(nodes.Count(id => id == localId)).IsEqualTo(1); // its own write is not applied again from the log
 	}
 
+	[Test]
+	public async Task Should_read_one_stream_of_a_log_holding_two()
+	{
+		var streams = new List<Guid> { Guid.NewGuid(), Guid.NewGuid() };
+		streams.Sort((a, b) => a.CompareBigEndian(b)); // the asked stream sorts first: a read that ran on would reach the other
+		var log = SecondTab();
+		var first = NodeAdded(streams[0], Guid.CreateVersion7(), Guid.NewGuid());
+		var second = NodeAdded(streams[0], Guid.CreateVersion7(), Guid.NewGuid());
+		await log.AppendAsync(first);
+		await log.AppendAsync(second);
+		await log.AppendAsync(NodeAdded(streams[1], Guid.CreateVersion7(), Guid.NewGuid()));
+		var storage = new BlobEventStorage(Store, ServiceProvider.GetRequiredService<ISbxSerializerFactory>());
+
+		var whole = await storage.GetAllAsync((streams[0], default)).Select(x => x.EventId).ToListAsync();
+		var afterFirst = await storage.GetAllAsync((streams[0], first.SequenceId)).Select(x => x.EventId).ToListAsync();
+
+		await Assert.That(whole).IsEquivalentTo([first.EventId, second.EventId]);
+		await Assert.That(afterFirst).IsEquivalentTo([second.EventId]);
+	}
+
 	ComponentAddedEvent NodeAdded(Guid streamId, Guid eventId, Guid nodeId, TypeMetadata? container = null)
 	{
 		container ??= ServiceProvider.GetRequiredService<ITypeMetadataProvider>().GetTypeMetadata(typeof(TestComponentNode));

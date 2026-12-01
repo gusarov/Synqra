@@ -420,9 +420,8 @@ public abstract class AppendStorageTests : BaseTest
 		{
 			EmergencyLog.Default.LogDebug($"AfterCursor: {item.CollectionId} {item.ObjectId} {item.Blob}");
 		}
-		// A full key is a cursor (point lookups are GetAsync, above): the read is everything appended after item2.
-		await Assert.That(afterCursor).HasCount(1);
-		await Assert.That(((MyPocoTask)afterCursor[0].Blob).Subject).IsEqualTo(((MyPocoTask)item3.Blob).Subject);
+		// A full key is a cursor within its collection (point lookups are GetAsync, above): item2 is the collection's last, item3 is another's.
+		await Assert.That(afterCursor).IsEmpty();
 	}
 }
 
