@@ -274,6 +274,14 @@ public class SqliteStorageTests : BaseTest
 	}
 
 	[Test]
+	public async Task Should_refuse_a_partition()
+	{
+		using var blobStorage = new SqliteBlobStorage<Guid>(new SqliteBlobStorageOptions { ConnectionString = $"Data Source={Path.Combine(Path.GetDirectoryName(_dbPath)!, "sqlite_blobs.db")}" }, "blobs");
+
+		await Assert.ThrowsAsync<NotSupportedException>(async () => await blobStorage.EnumerateBlobsAsync(GuidExtensions.CreateVersion7()).ToListAsync()); // single-GUID keys have no partition
+	}
+
+	[Test]
 	public async Task Should_survive_reopen()
 	{
 		var id = GuidExtensions.CreateVersion7();

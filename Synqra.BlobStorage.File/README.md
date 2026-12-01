@@ -55,7 +55,7 @@ The storage directory is created on the **first write**, not at construction. Re
 
 ### Key enumeration
 
-`EnumerateKeysAsync` walks the directory tree recursively in **ordinal, depth-first order** (files before subdirectories at each level). An optional `from` parameter filters to keys whose hex prefix matches — useful for range scans over time-sorted UUIDv7 keys.
+`EnumerateKeysAsync` walks the directory tree recursively in **ordinal, depth-first order** (files before subdirectories at each level). An optional `partition` (the first GUID of a `(Guid, Guid)` key) walks only that partition's folder; an optional `after` cursor starts strictly after that key.
 
 ---
 
