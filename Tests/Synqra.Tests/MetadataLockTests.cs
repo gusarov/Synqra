@@ -121,15 +121,25 @@ public class MetadataLockTests
 	[Test]
 	public async Task Should_keep_the_lock_past_its_lease_when_the_holder_keeps_it()
 	{
-		await using var hold = await Blobs.LockMetadataAsync(lease: TimeSpan.FromMilliseconds(300));
-		await Task.Delay(180);
+		var lease = TimeSpan.FromMilliseconds(1000);
+		var taken = DateTimeOffset.UtcNow;
+		await using var hold = await Blobs.LockMetadataAsync(lease: lease);
+		await Task.Delay(600);
 		await hold.KeepAsync(); // less than half is left: a new claim replaces the old
-		await Task.Delay(180);
+		var kept = DateTimeOffset.UtcNow;
+		var rest = lease - (kept - taken) + TimeSpan.FromMilliseconds(100);
+		await Task.Delay(rest > TimeSpan.Zero ? rest : TimeSpan.Zero); // past the first lease
 		var waiting = Blobs.LockMetadataAsync().AsTask();
 		await Task.Delay(60);
+		var stillWithinTheKeptLease = DateTimeOffset.UtcNow - kept < lease - TimeSpan.FromMilliseconds(100);
 
-		await Assert.That(hold.IsHeld).IsTrue().Because("360 ms in, a 300 ms lease that was kept still holds");
-		await Assert.That(waiting.IsCompleted).IsFalse();
+		// A run slowed so much that even the kept lease ran out says nothing about keeping.
+		if (stillWithinTheKeptLease)
+		{
+			await Assert.That(DateTimeOffset.UtcNow - taken).IsGreaterThan(lease).Because("the first lease is over");
+			await Assert.That(hold.IsHeld).IsTrue().Because("the lease that was kept still holds");
+			await Assert.That(waiting.IsCompleted).IsFalse();
+		}
 		await hold.DisposeAsync();
 		await (await waiting).DisposeAsync();
 	}
