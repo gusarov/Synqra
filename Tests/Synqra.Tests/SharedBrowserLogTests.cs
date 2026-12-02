@@ -157,22 +157,45 @@ public class SharedBrowserLogTests : TestsStateManagement
 
 		public int TailMoves { get; private set; }
 
+		/// <summary>The event records held; the metadata records beside them (in the metadata partition) are counted apart.</summary>
 		public int Count
 		{
 			get
 			{
 				lock (_blobs)
 				{
-					return _blobs.Count;
+					return _blobs.Keys.Count(x => x.Stream != SynqraGuids.SynqraMetadataPartitionId);
 				}
 			}
 		}
 
-		public ValueTask<(Guid Stream, Guid Sequence)> ReadTailAsync(CancellationToken cancellationToken = default)
+		public int SchemaRecords
+		{
+			get
+			{
+				lock (_blobs)
+				{
+					return _blobs.Keys.Count(x => x.Stream == SynqraGuids.SynqraMetadataPartitionId);
+				}
+			}
+		}
+
+		/// <summary>The path each metadata key was made from, as the store was told it.</summary>
+		public Dictionary<(Guid Stream, Guid Sequence), string> MetadataPaths { get; } = new();
+
+		public void RememberMetadataPath((Guid Stream, Guid Sequence) key, string path)
+		{
+			MetadataPaths[key] = path;
+		}
+
+		/// <summary>Runs once, before the next plain write lands: another writer's write in between.</summary>
+		public Func<Task>? BeforeNextWrite { get; set; }
+
+		public ValueTask<(Guid Stream, Guid Sequence)> ReadTailAsync(Guid? partition = null, CancellationToken cancellationToken = default)
 		{
 			lock (_blobs)
 			{
-				return ValueTask.FromResult(_blobs.Count == 0 ? default : _blobs.Keys.Last());
+				return ValueTask.FromResult(_blobs.Keys.LastOrDefault(x => partition is null || x.Stream == partition));
 			}
 		}
 
@@ -187,7 +210,7 @@ public class SharedBrowserLogTests : TestsStateManagement
 			TailAppendResult outcome;
 			lock (_blobs)
 			{
-				var tail = _blobs.Count == 0 ? default : _blobs.Keys.Last();
+				var tail = _blobs.Keys.LastOrDefault(x => x.Stream == key.Stream); // the tail of the key's partition
 				if (_tags.Contains(uniqueTag))
 				{
 					outcome = TailAppendResult.Duplicate;
@@ -247,13 +270,18 @@ public class SharedBrowserLogTests : TestsStateManagement
 			}
 		}
 
-		public ValueTask WriteBlobAsync((Guid Stream, Guid Sequence) key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default)
+		public async ValueTask WriteBlobAsync((Guid Stream, Guid Sequence) key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default)
 		{
+			var interleave = BeforeNextWrite;
+			BeforeNextWrite = null;
+			if (interleave is not null)
+			{
+				await interleave();
+			}
 			lock (_blobs)
 			{
-				_blobs.Add(key, blob.ToArray());
+				_blobs.Add(key, blob.ToArray()); // a taken key is refused, as IndexedDB's add refuses it
 			}
-			return ValueTask.CompletedTask;
 		}
 
 		public ValueTask DeleteBlobAsync((Guid Stream, Guid Sequence) key, CancellationToken cancellationToken = default)

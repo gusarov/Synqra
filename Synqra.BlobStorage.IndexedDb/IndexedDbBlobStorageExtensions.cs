@@ -37,6 +37,7 @@ public static class IndexedDbBlobStorageExtensions
 		services.AddOptions<IndexedDbBlobStorageOptions>()
 			.Bind(configuration.GetSection("Storage:BlobStorage:IndexedDb"));
 		services.TryAddSingleton<IndexedDbJsInterop>();
+		services.TryAddSingleton<SharedIndexedDbDatabase>();
 		services.TryAddKeyedSingleton<IndexedDbBlobStorage<TKey>>(storeName, (serviceProvider, key) =>
 			new IndexedDbBlobStorage<TKey>(
 				serviceProvider.GetRequiredService<IndexedDbJsInterop>(),

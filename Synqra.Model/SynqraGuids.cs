@@ -50,6 +50,8 @@ public static class SynqraGuids
 	 *   - 0x000: no semantic type — one-off reserved values (e.g. SynqraTypeNamespaceId, node 1)
 	 *   - 0x001: Component/entity instances
 	 *   - 0x005: Stream — the mandatory security boundary; node is an instance counter
+	 *   - 0x006: Schema record of a blob storage — node is the slot's SBX header value (the slot as a zigzag number,
+	 *     so slot 2 is node 4: the last byte of the key is the first byte of every record written under that slot)
 	 *   - 0x00C: NEVER ALLOCATE. This is family 0 code 0C, not "a command". A generic "some command"
 	 *     instance class briefly lived here and must not return: commands are family C, and a command
 	 *     instance carries the Cnn of the concrete command type it is. Command ids are spaced by
@@ -71,6 +73,8 @@ public static class SynqraGuids
 	 *   - C0DE0000-0000-8000-8000-000000000000 is a reserved UUID to identify principles behind custom UUIDs (vendor-neutral)
 	 *   - C0DEADD0-1032-8000-8000-000000000000 is a reserved synqra-zero UUID to identify "the Synqra UUID reservations table and principles document". Sha256('synqra')[..4] = ADD01032
 	 *   - C0DEADD0-1032-8000-8000-000000000001 is the Synqra object-type namespace (family 0 code 00, node 1) — the fixed salt for derived (v5) type ids. See SynqraTypeNamespaceId.
+	 *   - C0DEADD0-1032-8000-8000-000000000002 is the Synqra metadata-key namespace (family 0 code 00, node 2) — the fixed salt for the (v5) key of a blob storage's metadata record, derived from its path (".system", ".schemas/1"). See SynqraMetadataKeyNamespaceId.
+	 *   - C0DEADD0-1032-8000-8000-000000000003 is the partition a blob storage files its metadata under (family 0 code 00, node 3). See SynqraMetadataPartitionId.
 	 *
 	 * For Synqra: SHA256("synqra") → first 4 bytes → ADD01032
 	 * To compute: pwsh -c "$h=[Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes('synqra'));($h[0..3]|%{$_.ToString('X2')})-join''"
@@ -85,6 +89,26 @@ public static class SynqraGuids
 	// exists this MUST NOT change. (It was migrated once, from the legacy random BAD8F923… salt, to the
 	// self-documenting C0DE form; affected types carry [SynqraLegacyTypeId] aliases for the old ids.)
 	public static Guid SynqraTypeNamespaceId = new("C0DEADD0-1032-8000-8000-000000000001");
+
+	// The Synqra metadata-key namespace: the fixed salt fed to CreateVersion5(namespace, path) to derive the key a blob
+	// storage keeps a metadata record under (see BlobStorageMetadataExtensions). Paths are strings: ".system" (the storage
+	// itself: properties, configs, format), ".schemas/1" (a schema record), ".upgrade/1" (a migration of its blobs).
+	// The key is that v5 with its first two bytes zeroed, so a storage lists its metadata together ("0000...").
+	// This value is a persisted contract: the derived keys are written into stores, so once data exists this MUST NOT change.
+	public static readonly Guid SynqraMetadataKeyNamespaceId = new("C0DEADD0-1032-8000-8000-000000000002");
+
+	// The partition a blob storage with (GUID, GUID) keys files its metadata under: the first part of every metadata key
+	// (schema records, the records of metadata paths, the claims on the metadata lock). It is a partition of its own, read
+	// by its id like any stream's; no stream has this id, and an empty or mistaken stream id is never taken for metadata.
+	// Family 0 code 00 (a standalone well-known value), node 3.
+	// This value is a persisted contract: the keys are written into stores, so once data exists this MUST NOT change.
+	public static readonly Guid SynqraMetadataPartitionId = new("C0DEADD0-1032-8000-8000-000000000003");
+
+	// Family 0 code 006 with an empty node: the keys of a blob storage's schema records are this value with the slot's SBX
+	// header value as the node (see BlobStorageMetadataExtensions.CreateSchemaKey), so the schema of a record is one read of
+	// a key computed from the record's first bytes, and the schema records of a storage sort in slot order.
+	// This value is a persisted contract: the keys are written into stores, so once data exists this MUST NOT change.
+	public static readonly Guid SynqraSchemaRecordId = new("C0DEADD0-1032-8000-8006-000000000000");
 
 	// There is no default/root stream. A stream id is a first-class, mandatory value (a security
 	// boundary): multitenant stores read the ambient SynqraStreamContext.Current (entered per

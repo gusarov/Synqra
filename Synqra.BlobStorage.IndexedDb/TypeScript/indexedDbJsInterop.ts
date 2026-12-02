@@ -1,10 +1,11 @@
-// One IndexedDB database per Synqra stream — the database name carries the stream id (see
-// IndexedDbBlobStorage.ComposeDatabaseName on the C# side). A stream is the honest, replicated
-// event copy every participant agrees on; a different user re-logging into the same browser gets
-// a different stream, hence a different database, and never sees the previous user's records.
-// Connections are therefore kept in a per-name map (not one module-global) so a graceful
-// re-login switch can open the new stream's database while closing the old one.
-const currentVersion = 1;
+// One IndexedDB database per store of a Synqra stream: the database name carries the stream id and the store name (see
+// IndexedDbBlobStorage.ComposeDatabaseName on the C# side). A different user re-logging into the same browser gets a
+// different stream, hence different databases, and never sees the previous user's records. Connections are kept in a
+// per-name map so a graceful re-login switch can open the new stream's databases while closing the old ones.
+//
+// The database's version is the store's upgrade flag: version N + 1 says upgrade N of its records is done (see
+// IndexedDbBlobStorage). A database is opened at whatever version it has; raiseVersion moves it up, and every other tab's
+// connection steps aside when it does.
 const separator = "§";
 // A store's unique tags (an event's EventId) live beside its records under "{storeName}#tag", so the store's own
 // key range (and getKeys) never sees them.
@@ -45,18 +46,32 @@ export function initialize(databaseName: string, objectStoreName: string): Promi
     return existing;
 }
 
-function openCore(databaseName: string, objectStoreName: string): Promise<OpenDb> {
-    return new Promise<OpenDb>((resolve, reject) => {
+function openCore(databaseName: string, objectStoreName: string, version?: number): Promise<OpenDb> {
+    const opening = new Promise<OpenDb>((resolve, reject) => {
         try {
-            const request = indexedDB.open(databaseName, currentVersion);
+            const request = version === undefined ? indexedDB.open(databaseName) : indexedDB.open(databaseName, version);
 
             request.onsuccess = function () {
-                resolve({ db: request.result, objectStoreName });
+                const db = request.result;
+                // Another tab raises the version: this connection closes once its transactions end, and the next call reopens.
+                db.onversionchange = function () {
+                    db.close();
+                    if (openDatabases.get(databaseName) === opening) {
+                        openDatabases.delete(databaseName);
+                    }
+                };
+                resolve({ db, objectStoreName });
             };
 
             request.onerror = function () {
-                openDatabases.delete(databaseName);
+                if (openDatabases.get(databaseName) === opening) {
+                    openDatabases.delete(databaseName);
+                }
                 reject(request.error);
+            };
+
+            request.onblocked = function () {
+                console.warn(`IndexedDB ${databaseName}: raising the version to ${version} waits for another tab to close its connection.`);
             };
 
             request.onupgradeneeded = function () {
@@ -66,10 +81,54 @@ function openCore(databaseName: string, objectStoreName: string): Promise<OpenDb
                 }
             };
         } catch (error) {
-            openDatabases.delete(databaseName);
+            if (openDatabases.get(databaseName) === opening) {
+                openDatabases.delete(databaseName);
+            }
             reject(error);
         }
     });
+    return opening;
+}
+
+// The database's version: 1 when new, N + 1 once upgrade N of its records is done.
+export async function getVersion(databaseName: string, objectStoreName: string): Promise<number> {
+    return (await initialize(databaseName, objectStoreName)).db.version;
+}
+
+// Moves the database up to the version, unless it is there already (another tab may have raised it first, even further).
+// Returns the version it has afterwards.
+export async function raiseVersion(databaseName: string, objectStoreName: string, version: number): Promise<number> {
+    let opened = await initialize(databaseName, objectStoreName);
+    if (opened.db.version < version) {
+        opened.db.close();
+        const raising = openCore(databaseName, objectStoreName, version);
+        openDatabases.set(databaseName, raising);
+        try {
+            opened = await raising;
+        } catch (error) {
+            if (!(error instanceof DOMException) || error.name !== "VersionError") {
+                throw error;
+            }
+            opened = await initialize(databaseName, objectStoreName); // raised past it meanwhile: opened as it is
+        }
+    }
+    return opened.db.version;
+}
+
+// Deletes a whole database: "absent" when there is none, "deleted", or "blocked" while another tab holds it open (the
+// deletion then completes by itself when that tab closes).
+export async function deleteDatabase(databaseName: string): Promise<string> {
+    let outcome = "absent";
+    if ((await indexedDB.databases()).some(x => x.name === databaseName)) {
+        await closeDatabase(databaseName);
+        outcome = await new Promise<string>((resolve, reject) => {
+            const request = indexedDB.deleteDatabase(databaseName);
+            request.onsuccess = () => resolve("deleted");
+            request.onerror = () => reject(request.error);
+            request.onblocked = () => resolve("blocked");
+        });
+    }
+    return outcome;
 }
 
 // Gracefully stop using a stream's database — closes the connection and drops it from the map so
@@ -115,17 +174,24 @@ export async function addBlob(
     await completion(transaction); // a failed write (a duplicate key) surfaces instead of vanishing
 }
 
-// The store's last key, or null when it is empty.
+// The keys of one partition of a store (those whose key text starts with partitionText), or of the whole store.
+function tailRange(storeName: string, partitionText: string | null | undefined): IDBKeyRange {
+    const prefix = `${storeName}${separator}${partitionText ?? ""}`;
+    return IDBKeyRange.bound(prefix, `${prefix}\uffff`);
+}
+
+// The last key of the partition (of the store when partitionText is null), or null when it holds none.
 export async function getTailKey(
     databaseName: string,
     objectStoreName: string,
-    storeName: string
+    storeName: string,
+    partitionText?: string | null
 ): Promise<string | null> {
     const opened = await initialize(databaseName, objectStoreName);
 
     return await new Promise<string | null>((resolve, reject) => {
         const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
-        const request = transaction.objectStore(opened.objectStoreName).openKeyCursor(storeRange(storeName), "prev");
+        const request = transaction.objectStore(opened.objectStoreName).openKeyCursor(tailRange(storeName, partitionText), "prev");
         request.onsuccess = function () {
             const cursor = request.result;
             resolve(cursor ? String(cursor.primaryKey).substring(storeName.length + separator.length) : null);
@@ -138,7 +204,7 @@ export async function getTailKey(
 
 // One readwrite transaction: IndexedDB runs readwrite transactions on a store one at a time, across tabs too, so
 // the check and the write cannot interleave with another writer's. Returns "appended", "duplicate" (the tag is
-// stored already) or "tailMoved" (the store's last key is not expectedTail; null = empty), writing only on "appended".
+// stored already) or "tailMoved" (the last key of the partition is not expectedTail; null = empty), writing only on "appended".
 export async function appendAtTail(
     databaseName: string,
     objectStoreName: string,
@@ -147,7 +213,8 @@ export async function appendAtTail(
     blob: Uint8Array | number[],
     json: string | null | undefined,
     uniqueTag: string,
-    expectedTail: string | null | undefined
+    expectedTail: string | null | undefined,
+    partitionText?: string | null
 ): Promise<string> {
     const opened = await initialize(databaseName, objectStoreName);
     const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
@@ -161,7 +228,7 @@ export async function appendAtTail(
         if (tagRequest.result !== undefined) {
             outcome = "duplicate";
         } else {
-            const tailRequest = collection.openKeyCursor(storeRange(storeName), "prev");
+            const tailRequest = collection.openKeyCursor(tailRange(storeName, partitionText), "prev");
             tailRequest.onsuccess = function () {
                 const cursor = tailRequest.result;
                 const tail = cursor ? String(cursor.primaryKey).substring(storeName.length + separator.length) : null;

@@ -1,3 +1,4 @@
+using Microsoft.Extensions.Logging;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Synqra;
@@ -5,15 +6,16 @@ using Synqra.BlobStorage;
 
 namespace Synqra.BlobStorage.IndexedDb;
 
-// Backs one Synqra stream when pinned. The IndexedDB database name carries the stream id, so a
-// different user re-logging into the same browser reads/writes a physically separate database and
-// never mixes with the previous user's acknowledged event copy. Which stream this instance serves
-// is fixed at construction by an optional StreamPin (a security boundary — see StreamPin): a pin
-// means single-tenant, physically isolated storage (database name {db}-{streamId:N}); no pin means
-// the multitenant bare database (every stream in one database, told apart by Event.StreamId above
-// this layer), exactly like the durable File/Mongo event stores. Instance-per-stream when pinned:
-// to switch streams on re-login, dispose this (which closes its database) and create the next
-// stream's storage.
+// One store of one Synqra stream when pinned. The IndexedDB database name carries the stream id and the store name, so a
+// different user re-logging into the same browser reads/writes physically separate databases and never mixes with the
+// previous user's acknowledged event copy. Which stream this instance serves is fixed at construction by an optional
+// StreamPin (a security boundary, see StreamPin): a pin means single-tenant, physically isolated storage (database name
+// {db}-{streamId:N}-{store}); no pin means the multitenant database {db}-{store} (every stream in it, told apart by
+// Event.StreamId above this layer), exactly like the durable File/Mongo event stores. Instance-per-stream when pinned: to
+// switch streams on re-login, dispose this (which closes its database) and create the next stream's storage.
+//
+// A store has its database to itself, so the database's version is the store's upgrade flag: the metadata record
+// ".upgrade/N" is not kept as a record, it reads "done" once the version is above N, and writing "done" raises the version.
 internal class IndexedDbBlobStorage<TKey> :
 	  ITailAppendBlobStorage<TKey>
 	, IJsonMirrorBlobStorage<TKey>
@@ -32,6 +34,9 @@ internal class IndexedDbBlobStorage<TKey> :
 	// the app is interactive. See InitializeAsync.
 	private readonly Lazy<Task> _initTask;
 
+	// The path each metadata key was made from, kept until its record is written: it goes beside the blob as its JSON.
+	private readonly System.Collections.Concurrent.ConcurrentDictionary<TKey, string> _metadataPaths = new();
+
 	public bool WantsJsonMirror => _options.PopulateDebugJson;
 
 	public IndexedDbBlobStorage(
@@ -48,14 +53,18 @@ internal class IndexedDbBlobStorage<TKey> :
 		_getKeyFromItem = getKeyFromItem;
 		_getKeyFromText = getKeyFromText;
 		_options = options;
-		_databaseName = ComposeDatabaseName(options.DatabaseName, streamPin);
+		_databaseName = ComposeDatabaseName(options.DatabaseName, streamPin, storeName);
 		_initTask = new Lazy<Task>(() => AsyncInvoker.InvokeAsync(InitializeAsync()));
 	}
 
-	// A stream_id is a security boundary — the database name that physically isolates one stream's
-	// records from another's derives directly from it. No pin keeps the bare base name (the
-	// multitenant store, whose records are told apart by Event.StreamId one layer up).
-	internal static string ComposeDatabaseName(string baseName, StreamPin? streamPin)
+	// A stream_id is a security boundary: the database name that physically isolates one stream's records from another's
+	// derives directly from it. No pin keeps the base name (the multitenant store, whose records are told apart by
+	// Event.StreamId one layer up). The store name ends it: a database holds one store.
+	internal static string ComposeDatabaseName(string baseName, StreamPin? streamPin, string storeName)
+		=> streamPin is null ? $"{baseName}-{storeName}" : $"{baseName}-{streamPin.StreamId:N}-{storeName}";
+
+	// The database every store of a stream shared before each store had its own.
+	internal static string ComposeSharedDatabaseName(string baseName, StreamPin? streamPin)
 		=> streamPin is null ? baseName : $"{baseName}-{streamPin.StreamId:N}";
 
 	private async Task InitializeAsync()
@@ -66,7 +75,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	public async ValueTask<byte[]> ReadBlobAsync(TKey key, CancellationToken cancellationToken = default)
 	{
 		await _initTask.Value;
-		var blob = await _indexedDbInterop.GetBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key));
+		var blob = await FindUpgradeMarkAsync(key) ?? await _indexedDbInterop.GetBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key));
 		if (blob is null)
 		{
 			throw new KeyNotFoundException("Blob is not found for key " + key);
@@ -75,10 +84,66 @@ internal class IndexedDbBlobStorage<TKey> :
 		return blob;
 	}
 
+	public async ValueTask<byte[]?> FindBlobAsync(TKey key, CancellationToken cancellationToken = default)
+	{
+		await _initTask.Value;
+		return await FindUpgradeMarkAsync(key) ?? await _indexedDbInterop.GetBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key));
+	}
+
+	// ".upgrade/N" is the database's own version here, not a record: N is done once the version is above N.
+	private const string UpgradePrefix = ".upgrade/";
+
+	IBlobStorage<TKey> Metadata => this;
+
+	// Metadata keys exist for the two key shapes metadata is filed under; keyed otherwise, the store holds only records.
+	private readonly bool _holdsMetadata = typeof(TKey) == typeof(Guid) || typeof(TKey) == typeof(ValueTuple<Guid, Guid>);
+
+	// "done" for the key of an upgrade the database's version says is done; null for every other key.
+	async ValueTask<byte[]?> FindUpgradeMarkAsync(TKey key)
+	{
+		byte[]? mark = null;
+		if (_holdsMetadata && Metadata.IsMetadataKey(key))
+		{
+			var version = await _indexedDbInterop.GetVersionAsync(_databaseName, _options.ObjectStoreName);
+			for (var upgrade = 1; upgrade < version && mark is null; upgrade++)
+			{
+				if (Equals(key, Metadata.CreateMetadataKey(UpgradePrefix + upgrade.ToString(System.Globalization.CultureInfo.InvariantCulture))))
+				{
+					mark = new BlobStorageMetadataCopy(ulong.MaxValue, "done"u8).ToBytes(); // the record's current copy, whatever else is kept
+				}
+			}
+		}
+		return mark;
+	}
+
+	public void RememberMetadataPath(TKey key, string path)
+	{
+		_metadataPaths[key] = path;
+	}
+
+	// A metadata record shows its path in the record's JSON, so DevTools reads ".schemas/0" beside a key that says nothing.
 	public async ValueTask WriteBlobAsync(TKey key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default)
 	{
 		await _initTask.Value;
-		await _indexedDbInterop.AddBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key), blob, json: null);
+		_metadataPaths.TryGetValue(key, out var path);
+		// Either copy of the record (the second is kept under the path with "~" after it).
+		if (path is not null
+			&& path.StartsWith(UpgradePrefix, StringComparison.Ordinal)
+			&& int.TryParse(path.AsSpan(UpgradePrefix.Length).TrimEnd('~'), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var upgrade)
+			&& new BlobStorageMetadataCopy(blob.Span) is { IsValid: true } copy
+			&& copy.Payload.AsSpan().SequenceEqual("done"u8)
+			)
+		{
+			// The upgrade is done: the database's version says so from now on, and the note of its progress goes.
+			var version = await _indexedDbInterop.RaiseVersionAsync(_databaseName, _options.ObjectStoreName, upgrade + 1);
+			EmergencyLog.Default.Stage($"indexeddb {_storeName}: upgrade {upgrade} is done, the database is at version {version}");
+			await _indexedDbInterop.DeleteAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key));
+		}
+		else
+		{
+			var json = path is not null ? "{\"metadata\":\"" + System.Text.Json.JsonEncodedText.Encode(path) + "\"}" : null;
+			await _indexedDbInterop.AddBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key), blob, json);
+		}
 	}
 
 	public async ValueTask WriteBlobAsync(TKey key, ReadOnlyMemory<byte> blob, string json, CancellationToken cancellationToken = default)
@@ -87,20 +152,22 @@ internal class IndexedDbBlobStorage<TKey> :
 		await _indexedDbInterop.AddBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key), blob, json);
 	}
 
-	public async ValueTask<TKey> ReadTailAsync(CancellationToken cancellationToken = default)
+	public async ValueTask<TKey> ReadTailAsync(Guid? partition = null, CancellationToken cancellationToken = default)
 	{
 		await _initTask.Value;
-		var tail = await _indexedDbInterop.GetTailKeyAsync(_databaseName, _options.ObjectStoreName, _storeName);
+		var tail = await _indexedDbInterop.GetTailKeyAsync(_databaseName, _options.ObjectStoreName, _storeName, PartitionTextOf(partition));
 		return tail is null ? default! : _getKeyFromText(tail);
 	}
 
-	// Every tab of the browser shares this database: the tag check, the tail check and the write run in one IndexedDB
+	// Every tab of the browser shares this database: the tag check, the check of the partition's tail and the write run in one IndexedDB
 	// transaction (see appendAtTail), so tabs agree on one order and one copy without talking to each other.
 	public async ValueTask<TailAppendResult> AppendAtTailAsync(TKey key, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, TKey expectedTail, CancellationToken cancellationToken = default)
 	{
 		await _initTask.Value;
 		var expectedTailText = Equals(expectedTail, default(TKey)) ? null : _getKeyFromItem(expectedTail);
-		var outcome = await _indexedDbInterop.AppendAtTailAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key), blob, json, uniqueTag, expectedTailText);
+		// The tail checked is the key's own partition's.
+		var partitionText = key is ValueTuple<Guid, Guid> filed ? PartitionTextOf(filed.Item1) : null;
+		var outcome = await _indexedDbInterop.AppendAtTailAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key), blob, json, uniqueTag, expectedTailText, partitionText);
 		return outcome switch
 		{
 			"appended" => TailAppendResult.Appended,

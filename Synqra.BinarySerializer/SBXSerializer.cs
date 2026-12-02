@@ -328,6 +328,9 @@ public class SbxSerializer : ISbxSerializer
 	/// <summary>Records from now on every mapping this serializer writes with, for <see cref="UsedMappings"/>.</summary>
 	public void TrackUsage() => _usedTypeIds ??= new HashSet<int>();
 
+	/// <summary>Starts <see cref="UsedMappings"/> over: the next payload's mappings alone.</summary>
+	public void ForgetUsage() => _usedTypeIds?.Clear();
+
 	/// <summary>The mappings written with since <see cref="TrackUsage"/>: exactly the mapped types a payload holds.</summary>
 	public IReadOnlyCollection<SbxMapping> UsedMappings => _usedTypeIds is null
 		? throw new InvalidOperationException("This serializer does not track the mappings it writes with; call TrackUsage first.")

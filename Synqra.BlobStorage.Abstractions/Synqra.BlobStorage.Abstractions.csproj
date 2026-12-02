@@ -6,4 +6,8 @@
     <RootNamespace>Synqra.BlobStorage</RootNamespace>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\Synqra.Model\Synqra.Model.csproj" /><!-- SynqraGuids: the metadata-key namespace -->
+  </ItemGroup>
+
 </Project>

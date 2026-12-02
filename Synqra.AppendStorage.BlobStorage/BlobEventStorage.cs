@@ -18,7 +18,7 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 	readonly GuidExtensions.Generator _stamps = GuidExtensions.CreateGenerator();
 
 	public BlobEventStorage(IBlobStorage<(Guid Stream, Guid Sequence)> blobStorage, ISbxSerializerFactory serializerFactory, JsonSerializerOptions? jsonMirrorOptions = null)
-		: base(blobStorage, serializerFactory, ev => (ev.StreamId, ev.SequenceId), jsonMirrorOptions)
+		: base(blobStorage, serializerFactory, ev => (ev.StreamId, ev.SequenceId), jsonMirrorOptions, keepSchemaRecords: true) // schema records are the store's metadata: under the empty stream, before every event, in no stream
 	{
 		_tailAppend = blobStorage as ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>;
 		_tags = _tailAppend as IUniqueTagIndex;
@@ -37,6 +37,7 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 		}
 		else
 		{
+			await PrepareAsync(cancellationToken);
 			var outcome = TailAppendResult.TailMoved;
 			var attempts = 0;
 			while (outcome == TailAppendResult.TailMoved)
@@ -45,8 +46,8 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 				{
 					EmergencyLog.Default.Stage($"log: the tail moved under event {item.EventId}, attempt {attempts}");
 				}
-				var tail = await _tailAppend.ReadTailAsync(cancellationToken);
-				_stamps.CreateVersion7OrApprove(tail.Sequence); // the clock follows the store's tail, whichever writer put it there
+				var tail = await _tailAppend.ReadTailAsync(item.StreamId, cancellationToken);
+				_stamps.CreateVersion7OrApprove(tail.Sequence); // the clock follows the stream's tail, whichever writer put it there
 				item.SequenceId = _stamps.CreateVersion7();
 				outcome = await _tailAppend.AppendAtTailAsync((item.StreamId, item.SequenceId), Serialize(item), JsonMirrorOf(item), item.EventId.ToString("N"), tail, cancellationToken);
 			}
@@ -79,14 +80,13 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 		}
 	}
 
-	/// <summary>The stream's last sequence: one read of the store's tail when it can tell; otherwise a scan of the stream.</summary>
+	/// <summary>The stream's last sequence: one read of the stream's tail when the store can tell; otherwise a scan of the stream.</summary>
 	public async Task<Guid> LastSequenceAsync(Guid streamId, CancellationToken cancellationToken = default)
 	{
 		var last = default(Guid);
 		if (_tailAppend is not null)
 		{
-			var tail = await _tailAppend.ReadTailAsync(cancellationToken);
-			last = tail.Stream == streamId ? tail.Sequence : await ScanLastSequenceAsync(streamId, cancellationToken);
+			last = (await _tailAppend.ReadTailAsync(streamId, cancellationToken)).Sequence; // the stream's own tail
 		}
 		else
 		{

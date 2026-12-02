@@ -10,6 +10,9 @@ public class FileBlobStorage<TKey> : IBlobStorage<TKey>
 	private readonly Func<TKey, string> _getPathFromKey;
 	private readonly Func<string, TKey> _getKeyFromPath;
 	private readonly string _folderPath;
+	// The store's own folder of metadata paths: a file per path (".schemas/1" is "metadata/.schemas/1") that holds the key of
+	// the metadata record, never its data. No key's file can sit under it: a key's first folder is 2 to 6 characters long.
+	private const string MetadataFolder = "metadata";
 	private bool _created;
 
 	public FileBlobStorage(
@@ -64,6 +67,28 @@ public class FileBlobStorage<TKey> : IBlobStorage<TKey>
 		}
 
 		return ValueTask.FromResult(System.IO.File.ReadAllBytes(fileName));
+	}
+
+	public ValueTask<byte[]?> FindBlobAsync(TKey key, CancellationToken cancellationToken = default)
+	{
+		var fileName = GetFileNameFor(_getPathFromKey(key), create: false);
+		return ValueTask.FromResult(System.IO.File.Exists(fileName) ? System.IO.File.ReadAllBytes(fileName) : null);
+	}
+
+	/// <summary>Keeps the path of a metadata record as a file under "metadata" that holds the record's key: the folder is browsable by name.</summary>
+	public void RememberMetadataPath(TKey key, string path)
+	{
+		var segments = path.Split('/');
+		if (segments.Any(x => x.Length == 0 || x == "." || x == ".." || x.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
+		{
+			throw new ArgumentException($"\"{path}\" is not a metadata path a folder can hold.", nameof(path));
+		}
+		var fileName = Path.Combine([_folderPath, MetadataFolder, .. segments]);
+		if (!System.IO.File.Exists(fileName))
+		{
+			Directory.CreateDirectory(Path.GetDirectoryName(fileName)!);
+			System.IO.File.WriteAllText(fileName, _getPathFromKey(key));
+		}
 	}
 
 	public ValueTask WriteBlobAsync(TKey key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default)
@@ -121,7 +146,7 @@ public class FileBlobStorage<TKey> : IBlobStorage<TKey>
 		if (rootInfo.Exists)
 		{
 			var afterHex = after is null || Equals(after, default(TKey)) ? null : _getPathFromKey(after);
-			foreach (var fileInfo in EnumerateFilesRecursive(rootInfo).TakeWhile(_ => !cancellationToken.IsCancellationRequested))
+			foreach (var fileInfo in EnumerateFilesRecursive(rootInfo, skip: MetadataFolder).TakeWhile(_ => !cancellationToken.IsCancellationRequested))
 			{
 				var keyHex = GetKeyHexFromPath(fileInfo.FullName);
 				var admitted = (partitionHex is null || keyHex.StartsWith(partitionHex, StringComparison.OrdinalIgnoreCase))
@@ -134,14 +159,14 @@ public class FileBlobStorage<TKey> : IBlobStorage<TKey>
 		}
 	}
 
-	private IEnumerable<FileInfo> EnumerateFilesRecursive(DirectoryInfo directoryInfo)
+	private IEnumerable<FileInfo> EnumerateFilesRecursive(DirectoryInfo directoryInfo, string? skip = null)
 	{
 		foreach (var objectFileInfo in directoryInfo.EnumerateFiles().OrderBy(x => x.Name, StringComparer.Ordinal))
 		{
 			yield return objectFileInfo;
 		}
 
-		foreach (var subDirectoryInfo in directoryInfo.EnumerateDirectories().OrderBy(x => x.Name, StringComparer.Ordinal))
+		foreach (var subDirectoryInfo in directoryInfo.EnumerateDirectories().Where(x => x.Name != skip).OrderBy(x => x.Name, StringComparer.Ordinal))
 		{
 			foreach (var nested in EnumerateFilesRecursive(subDirectoryInfo))
 			{

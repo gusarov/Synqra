@@ -23,6 +23,27 @@ public class IndexedDbJsInterop : IAsyncDisposable
 		await module.InvokeVoidAsync("initialize", databaseName, objectStoreName);
 	}
 
+	/// <summary>The database's version: 1 when new, N + 1 once upgrade N of its records is done.</summary>
+	public async Task<int> GetVersionAsync(string databaseName, string objectStoreName)
+	{
+		var module = await _moduleTask.Value;
+		return await module.InvokeAsync<int>("getVersion", databaseName, objectStoreName);
+	}
+
+	/// <summary>Moves the database up to <paramref name="version"/> unless it is there already; returns the version it has afterwards.</summary>
+	public async Task<int> RaiseVersionAsync(string databaseName, string objectStoreName, int version)
+	{
+		var module = await _moduleTask.Value;
+		return await module.InvokeAsync<int>("raiseVersion", databaseName, objectStoreName, version);
+	}
+
+	/// <summary>Deletes a whole database: "absent", "deleted", or "blocked" while another tab holds it (it then goes when that tab closes).</summary>
+	public async Task<string> DeleteDatabaseAsync(string databaseName)
+	{
+		var module = await _moduleTask.Value;
+		return await module.InvokeAsync<string>("deleteDatabase", databaseName);
+	}
+
 	public async Task CloseDatabaseAsync(string databaseName)
 	{
 		var module = await _moduleTask.Value;
@@ -35,18 +56,18 @@ public class IndexedDbJsInterop : IAsyncDisposable
 		await module.InvokeVoidAsync("addBlob", databaseName, objectStoreName, storeName, keyText, blob.ToArray(), json);
 	}
 
-	/// <summary>The store's last key text, or null when it is empty.</summary>
-	public async Task<string?> GetTailKeyAsync(string databaseName, string objectStoreName, string storeName)
+	/// <summary>The last key text of the partition (of the store when it is null), or null when it holds none.</summary>
+	public async Task<string?> GetTailKeyAsync(string databaseName, string objectStoreName, string storeName, string? partitionText)
 	{
 		var module = await _moduleTask.Value;
-		return await module.InvokeAsync<string?>("getTailKey", databaseName, objectStoreName, storeName);
+		return await module.InvokeAsync<string?>("getTailKey", databaseName, objectStoreName, storeName, partitionText);
 	}
 
-	/// <summary>One transaction: writes the record and its tag only while the tag is new and the tail is <paramref name="expectedTailText"/> (null = empty).</summary>
-	public async Task<string> AppendAtTailAsync(string databaseName, string objectStoreName, string storeName, string keyText, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, string? expectedTailText)
+	/// <summary>One transaction: writes the record and its tag only while the tag is new and the tail of the partition is <paramref name="expectedTailText"/> (null = empty).</summary>
+	public async Task<string> AppendAtTailAsync(string databaseName, string objectStoreName, string storeName, string keyText, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, string? expectedTailText, string? partitionText)
 	{
 		var module = await _moduleTask.Value;
-		return await module.InvokeAsync<string>("appendAtTail", databaseName, objectStoreName, storeName, keyText, blob.ToArray(), json, uniqueTag, expectedTailText);
+		return await module.InvokeAsync<string>("appendAtTail", databaseName, objectStoreName, storeName, keyText, blob.ToArray(), json, uniqueTag, expectedTailText, partitionText);
 	}
 
 	public async Task<byte[]?> GetBlobAsync(string databaseName, string objectStoreName, string storeName, string keyText)

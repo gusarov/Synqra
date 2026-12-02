@@ -15,8 +15,21 @@ public sealed class SeedingStream
 	public SeedingStream(string pageUrl)
 	{
 		_page = new Uri(pageUrl);
-		StreamId = Guid.TryParse(HttpUtility.ParseQueryString(_page.Query)["stream"], out var stream) ? stream : default;
+		var query = HttpUtility.ParseQueryString(_page.Query);
+		StreamId = Guid.TryParse(query["stream"], out var stream) ? stream : default;
+		Build = int.TryParse(query["build"], out var build) ? build : 2;
+		TracesStages = query["trace"] == "1";
 	}
+
+	/// <summary>
+	/// The build this load plays (<c>?build=</c>): 1 is the build before the last model change, with FooContosoEvent at its
+	/// earlier schema; anything else is this build. No page writes a FooContosoEvent, so the two builds read each other's
+	/// records and differ only in their schemas, as a deploy with a model change does.
+	/// </summary>
+	public int Build { get; }
+
+	/// <summary>Whether this load traces the stages of its start (<c>?trace=1</c>), for a test that reads the sequence.</summary>
+	public bool TracesStages { get; }
 
 	public Guid StreamId { get; }
 
