@@ -19,7 +19,7 @@ public sealed class BlobStorageMetadataLock<TKey> : IAsyncDisposable
 {
 	private readonly IBlobStorage<TKey> _storage;
 	private readonly string _owner = Guid.NewGuid().ToString("N");
-	private readonly TimeSpan _lease = TimeSpan.FromSeconds(30);
+	private readonly TimeSpan _lease;
 	// A claim that cannot be read is being written, or was cut short: it counts as another writer's for one lease from when it
 	// was first seen, then it is deleted.
 	private readonly Dictionary<TKey, long> _unreadableSince = new();
@@ -27,9 +27,10 @@ public sealed class BlobStorageMetadataLock<TKey> : IAsyncDisposable
 	private bool _announced;
 	private long _expires;
 
-	internal BlobStorageMetadataLock(IBlobStorage<TKey> storage)
+	internal BlobStorageMetadataLock(IBlobStorage<TKey> storage, TimeSpan lease)
 	{
 		_storage = storage;
+		_lease = lease;
 	}
 
 	/// <summary>Whether the hold has not expired: a holder that stalled past it has lost the lock.</summary>

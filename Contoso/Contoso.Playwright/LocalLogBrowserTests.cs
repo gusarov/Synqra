@@ -168,6 +168,33 @@ public class LocalLogBrowserTests : BrowserTest
 		}
 	}
 
+	/// <summary>
+	/// A tab died while it held the metadata lock: its claim is still in the store. A tab of a new build needs the lock for its
+	/// schema slot; it waits until the dead tab's claim has expired, deletes it and goes on.
+	/// </summary>
+	[Test]
+	public async Task Should_take_over_the_metadata_lock_of_a_tab_that_died_holding_it()
+	{
+		var stream = await CreateServerStreamAsync();
+		var context = await NewContext();
+		var stays = await context.NewPageAsync();
+		await OpenAsync(stays, stream, build: 1);
+		await AddItemAsync(stays, stream, "before the tab died");
+		// What the dead tab left: its claim in the metadata partition, a second and a half from expiring.
+		var expires = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 1500;
+		var claim = $"c0deadd0103280008000000000000003{Guid.CreateVersion7():N}";
+		await stays.EvaluateAsync(PlantScript, new object[] { $"Events-{stream:N}", claim, System.Text.Encoding.ASCII.GetBytes($"deadtab {expires}").Select(x => (int)x).ToArray() });
+
+		var next = await context.NewPageAsync();
+		await OpenAsync(next, stream, build: 2);
+		await AddItemAsync(next, stream, "after the tab died"); // its first write needs the lock, for the new build's slot
+
+		Assert.That(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), Is.GreaterThanOrEqualTo(expires), "the claim is waited out, not taken from a tab that may live");
+		var blobs = await ReadFirstBytesAsync(next, $"Events-{stream:N}");
+		Assert.That(blobs.Count(x => x == 7), Is.EqualTo(2), "the new build's schema record is written once the lock is taken");
+		Assert.That(blobs.Where(x => x != 7 && x != 2 && x != 4), Is.Empty, "the dead tab's claim is deleted, and this tab's own released");
+	}
+
 	// Every IndexedDB step of a tab waits a random moment first, the tab frozen meanwhile: tabs fall asleep between their steps.
 	const string StallingStorageScript =
 		"""

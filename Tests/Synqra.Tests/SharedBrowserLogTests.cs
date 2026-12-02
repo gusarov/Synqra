@@ -191,6 +191,9 @@ public class SharedBrowserLogTests : TestsStateManagement
 		/// <summary>Runs once, before the next plain write lands: another writer's write in between.</summary>
 		public Func<Task>? BeforeNextWrite { get; set; }
 
+		/// <summary>Runs once, before the next listing of keys is taken: another writer's write in between.</summary>
+		public Func<Task>? BeforeNextList { get; set; }
+
 		public ValueTask<(Guid Stream, Guid Sequence)> ReadTailAsync(Guid? partition = null, CancellationToken cancellationToken = default)
 		{
 			lock (_blobs)
@@ -232,6 +235,12 @@ public class SharedBrowserLogTests : TestsStateManagement
 
 		public async IAsyncEnumerable<(Guid Stream, Guid Sequence)> EnumerateKeysAsync(Guid? partition = null, (Guid Stream, Guid Sequence) after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 		{
+			var interleave = BeforeNextList;
+			BeforeNextList = null;
+			if (interleave is not null)
+			{
+				await interleave();
+			}
 			List<(Guid Stream, Guid Sequence)> keys;
 			lock (_blobs)
 			{

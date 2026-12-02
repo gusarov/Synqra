@@ -174,12 +174,13 @@ public static class BlobStorageMetadataExtensions
 
 	/// <summary>
 	/// Takes the storage's metadata lock, waiting while another writer holds it (see <see cref="BlobStorageMetadataLock{TKey}"/>);
-	/// it is released by disposing what is returned.
+	/// it is released by disposing what is returned. <paramref name="lease"/> is how long a hold lasts unless it is kept
+	/// (30 seconds when not said): how long a writer that died is waited for.
 	/// </summary>
-	public static async ValueTask<BlobStorageMetadataLock<TKey>> LockMetadataAsync<TKey>(this IBlobStorage<TKey> storage, CancellationToken cancellationToken = default)
+	public static async ValueTask<BlobStorageMetadataLock<TKey>> LockMetadataAsync<TKey>(this IBlobStorage<TKey> storage, CancellationToken cancellationToken = default, TimeSpan? lease = null)
 		where TKey : notnull, IComparable<TKey>
 	{
-		var hold = new BlobStorageMetadataLock<TKey>(storage);
+		var hold = new BlobStorageMetadataLock<TKey>(storage, lease ?? TimeSpan.FromSeconds(30));
 		try
 		{
 			while (!await hold.TakeAsync(cancellationToken))
