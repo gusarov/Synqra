@@ -53,6 +53,15 @@ public class SqliteBlobStorage<TKey> : IBlobStorage<TKey>
 		throw new KeyNotFoundException("Blob is not found for key " + key);
 	}
 
+	public ValueTask<byte[]?> FindBlobAsync(TKey key, CancellationToken cancellationToken = default)
+	{
+		using var cmd = _connection.CreateCommand();
+		cmd.CommandText = "SELECT data FROM blobs WHERE store_name = @store_name AND id = @id";
+		cmd.Parameters.AddWithValue("@store_name", _storeName);
+		cmd.Parameters.AddWithValue("@id", EncodeKey(key));
+		return ValueTask.FromResult(cmd.ExecuteScalar() as byte[]);
+	}
+
 	public ValueTask WriteBlobAsync(TKey key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default)
 	{
 		using var cmd = _connection.CreateCommand();

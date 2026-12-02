@@ -16,6 +16,10 @@ var builder = WebAssemblyHostBuilder.CreateDefault(args);
 // The page's stream is read before the host is built: it names the IndexedDB store the log lives in.
 var seedingStream = new SeedingStream(JSHost.GlobalThis.GetPropertyAsJSObject("location")!.GetPropertyAsString("href")!);
 builder.Services.AddSingleton(seedingStream);
+if (seedingStream.TracesStages)
+{
+	AppContext.SetSwitch("Synqra.Trace.Stages", true);
+}
 
 // Event Storage
 if (seedingStream.IsSelected)
@@ -31,7 +35,14 @@ builder.Services.AddSbxSerializer(ser =>
 {
 	ser.Map(100, typeof(ContosoItem));
 	ser.Map(101, typeof(FooContosoCommand));
-	ser.Map(102, typeof(FooContosoEvent));
+	if (seedingStream.Build == 1)
+	{
+		ser.Map(102, 2026.134, typeof(FooContosoEvent)); // the build before FooContosoEvent gained SequenceId
+	}
+	else
+	{
+		ser.Map(102, typeof(FooContosoEvent));
+	}
 	ser.Map(103, typeof(ContosoSceneNode));
 	ser.Map(104, typeof(ContosoScenePosition));
 	ser.Map(105, typeof(ContosoSceneTag));

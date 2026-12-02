@@ -647,6 +647,13 @@ gap is expected.
     An event received from the master is never sent back; the outbound cursor moves past it once nothing sent is still
     unacknowledged. Every click waits for the fold, so each extra full read (three per load, one per local write, and an echo
     of every received event, its large frames grown through exceptions) left the UI dead for minutes on a large stream.
+  - **A blob storage's metadata is data in the storage itself** (`BlobStorageMetadataExtensions`). A metadata record is
+    named by a path and stored under the GUID v5 of that path in `SynqraGuids.SynqraMetadataKeyNamespaceId`, its first two bytes zeroed (metadata keys list together); the storage
+    shapes the GUID into a key of its own (a GUID key is the GUID; a (stream, sequence) key files it in the metadata partition, `SynqraGuids.SynqraMetadataPartitionId`,
+    before every event). Well-known paths: `.system` (the storage itself: properties, configs, format), `.schemas/{slot}`
+    (an SBX schema record, kept by `BlobAppendStorage`), `.upgrade/{n}` (a migration of its blobs). A key does not give its
+    path back, so the storage is told the path before each write (`RememberMetadataPath`) and may keep it for browsing:
+    IndexedDB shows it as the record's JSON. An engine never reads a metadata key as a record (`IsMetadataKey`).
   - **Registration is explicit, no decoration:** register the storage keyed by `x => (x.StreamId, x.SequenceId)`, then
     `AddServerEventLog()` / `AddClientEventLog()` (optionally keyed); consumers ask for `IEventLog`.
   - **The host owns the Mongo database.** Synqra never opens a client: `AddMongoEventStorage(serviceKey, databaseKey)` and
