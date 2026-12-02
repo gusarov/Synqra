@@ -117,31 +117,51 @@ public class MetadataLockTests
 		await Assert.That(await CountClaimsAsync()).IsEqualTo(1).Because("only the new holder's claim is there");
 	}
 
-	/// <summary>A holder that works for long keeps its claim: past the first lease it still holds, and another writer still waits.</summary>
+	/// <summary>
+	/// A holder that works for long keeps its claim: once less than half of the lease is left, its claim is replaced by one that
+	/// expires later. Read from what the store holds, not from a clock: a slow run changes nothing about it.
+	/// </summary>
 	[Test]
-	public async Task Should_keep_the_lock_past_its_lease_when_the_holder_keeps_it()
+	public async Task Should_replace_its_claim_with_a_later_one_when_the_holder_keeps_the_lock()
 	{
-		var lease = TimeSpan.FromMilliseconds(1000);
-		var taken = DateTimeOffset.UtcNow;
-		await using var hold = await Blobs.LockMetadataAsync(lease: lease);
-		await Task.Delay(600);
-		await hold.KeepAsync(); // less than half is left: a new claim replaces the old
-		var kept = DateTimeOffset.UtcNow;
-		var rest = lease - (kept - taken) + TimeSpan.FromMilliseconds(100);
-		await Task.Delay(rest > TimeSpan.Zero ? rest : TimeSpan.Zero); // past the first lease
-		var waiting = Blobs.LockMetadataAsync().AsTask();
-		await Task.Delay(60);
-		var stillWithinTheKeptLease = DateTimeOffset.UtcNow - kept < lease - TimeSpan.FromMilliseconds(100);
+		await using var hold = await Blobs.LockMetadataAsync(lease: TimeSpan.FromMilliseconds(1000));
+		var first = await ReadClaimExpiriesAsync();
+		await Task.Delay(550);
+		var heldWhenKept = hold.IsHeld; // a run stalled past the whole lease lost the lock: it says nothing about keeping
+		await hold.KeepAsync();
+		var kept = await ReadClaimExpiriesAsync();
 
-		// A run slowed so much that even the kept lease ran out says nothing about keeping.
-		if (stillWithinTheKeptLease)
+		if (heldWhenKept)
 		{
-			await Assert.That(DateTimeOffset.UtcNow - taken).IsGreaterThan(lease).Because("the first lease is over");
-			await Assert.That(hold.IsHeld).IsTrue().Because("the lease that was kept still holds");
-			await Assert.That(waiting.IsCompleted).IsFalse();
+			await Assert.That(kept.Count).IsEqualTo(1).Because("the new claim replaces the old one");
+			await Assert.That(kept[0]).IsGreaterThan(first[0]).Because("and expires later");
 		}
-		await hold.DisposeAsync();
-		await (await waiting).DisposeAsync();
+	}
+
+	/// <summary>With more than half of the lease left there is nothing to keep: the claim stays as it is.</summary>
+	[Test]
+	public async Task Should_leave_its_claim_alone_while_more_than_half_of_the_lease_is_left()
+	{
+		await using var hold = await Blobs.LockMetadataAsync(lease: TimeSpan.FromSeconds(60));
+		var first = await ReadClaimExpiriesAsync();
+
+		await hold.KeepAsync();
+
+		await Assert.That(await ReadClaimExpiriesAsync()).IsEquivalentTo(first);
+	}
+
+	// When each claim in the store expires.
+	async Task<List<long>> ReadClaimExpiriesAsync()
+	{
+		var expiries = new List<long>();
+		await foreach (var key in Blobs.EnumerateKeysAsync(SynqraGuids.SynqraMetadataPartitionId))
+		{
+			if (key.Sequence.Version == 7)
+			{
+				expiries.Add(long.Parse(System.Text.Encoding.ASCII.GetString(await Blobs.ReadBlobAsync(key)).Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture));
+			}
+		}
+		return expiries;
 	}
 
 	// Another writer's claim, as it would have written it: "{owner} {expires}".
