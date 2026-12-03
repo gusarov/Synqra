@@ -188,10 +188,12 @@ public class LocalLogBrowserTests : BrowserTest
 		await ExpectAsync(tabA, "item-count", "1");
 
 		await tabB.GetByTestId("itemName").FillAsync("written in tab B");
-		await tabB.GetByTestId("btnAdd").ClickAsync();
+		// Awaited after the release: the hold freezes tab B, and a click waits for its page to settle.
+		var click = tabB.GetByTestId("btnAdd").ClickAsync();
 		await PostAsync($"api/streams/{stream:D}/hold/held"); // tab B's write is in the log and in its model; its replication is not told yet
 		await AddItemAsync(tabA, stream, "written in tab A");
 		await PostAsync($"api/streams/{stream:D}/hold/release");
+		await click;
 
 		await ExpectAsync(tabB, "item-count", "3");
 		await ExpectAsync(tabA, "item-count", "3");
