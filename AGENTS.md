@@ -223,6 +223,13 @@ A client seeds a stream only when it can **prove** the stream is new: it created
 the master found its log empty. An empty local log proves nothing: no timeout, no "probably caught up", no offline
 fallback. Seed through `IStreamSeeder` + `StreamSeeding` (docs/model.md §10), never from a page or a component.
 
+## A client on another build reloads (owner rule)
+
+A client on another build than its master reloads onto the master's build: `IEventReplicationService.ReloadRequired`, which
+the host turns into a page reload. Schemas that disagree, a frame the client cannot read, or a master that names no version
+halt the run; nothing is skipped. Read [`docs/replication-version.md`](docs/replication-version.md) before touching reloads,
+builds, versions or schemas on the replication path: this is the third attempt, and nothing parallel to it may be added.
+
 ## AOT And Serialization Constraints
 
 - Keep **System.Text.Json** compatibility in mind when changing models, events, or storage formats.
