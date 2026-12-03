@@ -90,7 +90,23 @@ else
         }
     }
 
-    private void OnCommandProcessed(object? sender, EventArgs args) => _ = InvokeAsync(StateHasChanged);
+    private void OnCommandProcessed(object? sender, EventArgs args)
+    {
+        HoldForTest();
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    // A browser test stops this tab here: its own events are in the log and folded in, and replication has not been told yet.
+    // The request is synchronous, so nothing else runs in the tab until the test lets it go (ContosoTabHolds on the host).
+    // Only a page the test gave the function to asks.
+    private void HoldForTest()
+    {
+        var js = (IJSInProcessRuntime)JS;
+        if (js.Invoke<bool>("hasOwnProperty", "synqraContosoHold"))
+        {
+            js.InvokeVoid("synqraContosoHold", $"api/streams/{SeedingStream.StreamId:D}/hold");
+        }
+    }
 
     // What the server sent is in the log: the provider folds it into the projection.
     private void OnEventsReceived() => _ = InvokeAsync(async () =>

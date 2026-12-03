@@ -1,4 +1,5 @@
 using System.Net.Http.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Playwright;
 
 namespace Contoso.Playwright;
@@ -63,10 +64,8 @@ public class LocalLogBrowserTests : BrowserTest
 	/// stalls for a random moment before every IndexedDB step, so their steps interleave differently on every run. They must end
 	/// with one log: one schema record per build, no record lost or doubled, and no claim on the metadata lock left behind.
 	/// <para>
-	/// What the log holds is read by a tab opened afterwards, which replays it whole. The tabs that were open are not asked to
-	/// show each other's last record: a tab whose send loop meets another tab's event in the shared log before the master
-	/// pushes it takes the push for known and does not fold it in until its next catch-up (EventReplicationService, apart from
-	/// the storage this test is about).
+	/// Every tab shows every record in the end, the other tabs' included: a tab's model follows the shared log whichever tab
+	/// wrote to it, and whichever tab's upload the master stored.
 	/// </para>
 	/// </summary>
 	[Test]
@@ -132,12 +131,12 @@ public class LocalLogBrowserTests : BrowserTest
 			await AddItemAsync(page, stream, $"after the deploy, tab {i}");
 		}));
 
-		// A tab opened now replays the whole log: every record is there once.
-		var witness = await context.NewPageAsync();
-		pages.Add(witness); // its state is printed with the others'
-		await OpenAsync(witness, stream, build: 2);
-		await ExpectAsync(witness, "item-count", (1 + 2 * tabs).ToString());
-		await ExpectAsync(witness, "welcome-count", "1");
+		// Every tab holds every record once, its own and the other tabs'.
+		foreach (var page in pages)
+		{
+			await ExpectAsync(page, "item-count", (1 + 2 * tabs).ToString());
+			await ExpectAsync(page, "welcome-count", "1");
+		}
 		var blobs = await ReadFirstBytesAsync(pages[0], $"Events-{stream:N}");
 		lock (sequence)
 		{
@@ -167,6 +166,54 @@ public class LocalLogBrowserTests : BrowserTest
 			}
 		}
 	}
+
+	/// <summary>
+	/// Two tabs of one browser share the log and have a model each. A tab's replication walks the whole log, so it uploads another
+	/// tab's event itself; whichever tab uploads it, both show it. Tab B is stopped between folding its own write in and telling
+	/// its replication; tab A, cut off from the master, writes meanwhile. Tab B's upload is then the one the master stores, and the master
+	/// pushes that event to nobody.
+	/// </summary>
+	[Test]
+	public async Task Should_show_in_a_tab_another_tabs_write_that_the_tab_uploaded_itself()
+	{
+		var stream = await CreateServerStreamAsync();
+		var context = await NewContext();
+		var tabB = await context.NewPageAsync();
+		await tabB.AddInitScriptAsync(HoldScript);
+		await OpenAsync(tabB, stream);
+		await ExpectAsync(tabB, "item-count", "1"); // the welcome item, from the master: the shared log holds it now
+		var tabA = await context.NewPageAsync();
+		await tabA.RouteWebSocketAsync(ReplicationSocket, _ => { }); // its socket leads nowhere: what tab A sends never reaches the master
+		await OpenAsync(tabA, stream);
+		await ExpectAsync(tabA, "item-count", "1");
+
+		await tabB.GetByTestId("itemName").FillAsync("written in tab B");
+		await tabB.GetByTestId("btnAdd").ClickAsync();
+		await PostAsync($"api/streams/{stream:D}/hold/held"); // tab B's write is in the log and in its model; its replication is not told yet
+		await AddItemAsync(tabA, stream, "written in tab A");
+		await PostAsync($"api/streams/{stream:D}/hold/release");
+
+		await ExpectAsync(tabB, "item-count", "3");
+		await ExpectAsync(tabA, "item-count", "3");
+		Assert.That(await ReadItemsAsync(tabB), Is.EquivalentTo(new[] { "Welcome", "written in tab A", "written in tab B" }));
+	}
+
+	// The page's hold (SeedingPage.HoldForTest): a synchronous request the host answers once the test lets the tab go.
+	const string HoldScript =
+		"""
+		window.synqraContosoHold = url => { const request = new XMLHttpRequest(); request.open('POST', url, false); request.send(); };
+		""";
+
+	Regex ReplicationSocket => new("/api/synqra/ws");
+
+	async Task PostAsync(string path)
+	{
+		using var response = await _server.PostAsync(path, null);
+		response.EnsureSuccessStatusCode();
+	}
+
+	async Task<string[]> ReadItemsAsync(IPage page)
+		=> await page.EvaluateAsync<string[]>("() => [...document.querySelectorAll('[data-testid=\"item\"]')].map(x => x.textContent)");
 
 	/// <summary>
 	/// A tab died while it held the metadata lock: its claim is still in the store. A tab of a new build needs the lock for its

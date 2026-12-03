@@ -64,6 +64,7 @@ public static class ContosoReplicationExtensions
 		services.AddSingleton<ContosoServerStreams>();
 		services.AddSingleton<IContosoServerStreams>(sp => sp.GetRequiredService<ContosoServerStreams>());
 		services.AddStreamSeeder<ContosoWelcomeSeeder>();
+		services.AddSingleton<ContosoTabHolds>();
 		return services;
 	}
 
@@ -89,6 +90,10 @@ public static class ContosoReplicationExtensions
 		});
 		app.MapSynqraReplicationEndpoint();
 		app.MapPost("/api/streams", (ContosoServerStreams streams) => Results.Ok(new ContosoStreamCreated(streams.CreateStream())));
+		// A browser test's hold on a tab (ContosoTabHolds): the tab's own synchronous request, then the test's two.
+		app.MapPost("/api/streams/{stream:guid}/hold", (Guid stream, ContosoTabHolds holds) => holds.HoldAsync(stream));
+		app.MapPost("/api/streams/{stream:guid}/hold/held", (Guid stream, ContosoTabHolds holds) => holds.WaitUntilHeldAsync(stream));
+		app.MapPost("/api/streams/{stream:guid}/hold/release", (Guid stream, ContosoTabHolds holds) => holds.Release(stream));
 		app.MapGet("/api/streams/{stream:guid}/log", async (Guid stream, IEventLog log, CancellationToken cancellationToken) =>
 		{
 			var events = 0;
