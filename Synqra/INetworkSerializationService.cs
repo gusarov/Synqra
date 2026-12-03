@@ -17,6 +17,12 @@ public interface INetworkSerializationService
 	[Obsolete("Use Serialize with buffer parameter to reduce allocations")]
 	ArraySegment<byte> Serialize<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicProperties)] T>(T inv) => Serialize(inv, default);
 	T Deserialize<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicProperties)] T>(ReadOnlySpan<byte> bytes);
+
+	/// <summary>The schema record this side's frames are written with (SBX, docs/replication-version.md); empty when its frames name their fields themselves.</summary>
+	byte[] SchemaRecord => [];
+
+	/// <summary>What keeps this side and a peer writing with <paramref name="schemaRecord"/> from reading each other's frames: one line per conflicting type, empty when none.</summary>
+	IReadOnlyList<string> FindSchemaConflicts(ReadOnlySpan<byte> schemaRecord) => [];
 }
 
 public class JsonNetworkSerializationService : INetworkSerializationService
@@ -75,6 +81,14 @@ public class SbxNetworkSerializationService : INetworkSerializationService
 		_sbxSerializerFactory = sbxSerializerFactory;
 		Reinitialize();
 	}
+
+	SbxFrames Frames => field ??= new SbxFrames(_sbxSerializerFactory);
+
+	/// <inheritdoc />
+	public byte[] SchemaRecord => Frames.SchemaRecord;
+
+	/// <inheritdoc />
+	public IReadOnlyList<string> FindSchemaConflicts(ReadOnlySpan<byte> schemaRecord) => Frames.FindConflicts(schemaRecord);
 
 	public void Reinitialize()
 	{

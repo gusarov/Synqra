@@ -51,7 +51,8 @@ passes: no `CatchUpRequest`, no upload.
 
 A halted run:
 - applies nothing more and moves no watermark past what it applied;
-- sends nothing more;
+- starts no new send pass (a pass already under way may finish; its frames read right at the master, because the schemas
+  agreed);
 - opens no connection again;
 - ends `ExecuteTask`.
 

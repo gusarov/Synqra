@@ -45,6 +45,32 @@ public sealed class SbxFrames
 	/// <summary>This build's schema record: every versioned map id, its Synqra type id and the version it is written at.</summary>
 	public byte[] SchemaRecord { get; }
 
+	/// <summary>
+	/// What keeps this build from reading frames written with another writer's <paramref name="schemaRecord"/>, or the writer from
+	/// reading this build's: one line per map id both map at another version or as another type. A map id only one side maps is
+	/// none: a payload that uses it fails when read. Empty when the shared schemas agree.
+	/// </summary>
+	public IReadOnlyList<string> FindConflicts(ReadOnlySpan<byte> schemaRecord)
+	{
+		var mine = ReadSchemaRecord(SchemaRecord).ToDictionary(x => x.MapId);
+		var conflicts = new List<string>();
+		foreach (var (mapId, typeId, version, name) in ReadSchemaRecord(schemaRecord))
+		{
+			if (mine.TryGetValue(mapId, out var own))
+			{
+				if (own.TypeId != typeId)
+				{
+					conflicts.Add($"map id {mapId} is {name} ({typeId}) there and {own.Name} ({own.TypeId}) here");
+				}
+				else if (own.Version != version)
+				{
+					conflicts.Add(FormattableString.Invariant($"map id {mapId} ({name}) is at version {version} there and {own.Version} here"));
+				}
+			}
+		}
+		return conflicts;
+	}
+
 	/// <summary>A pointer frame: <paramref name="value"/> written with this build's schemas, which the storage keeps under <paramref name="slot"/>.</summary>
 	public byte[] WritePointerFrame<T>(in T value, uint slot)
 	{

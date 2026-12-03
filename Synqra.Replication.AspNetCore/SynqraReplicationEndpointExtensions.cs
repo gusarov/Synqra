@@ -493,7 +493,12 @@ public static class SynqraReplicationEndpointExtensions
 			var storage = serviceKey is null
 				? ctx.RequestServices.GetRequiredService<IEventLog>()
 				: ctx.RequestServices.GetRequiredKeyedService<IEventLog>(serviceKey);
-			var magicBytes = BitConverter.GetBytes(networkSerializationService.Magic);
+			// A client that asks gets the build and the schema record after the magic, ahead of every other frame; one that does not
+			// reads exactly the magic (docs/replication-version.md).
+			var magicBytes = ctx.Request.Query["synqra-version"] == "1"
+				? networkSerializationService.CreateHelloReply((ctx.RequestServices.GetService<IOptions<SynqraReplicationEndpointOptions>>()?.Value ?? new SynqraReplicationEndpointOptions()).Build)
+				: BitConverter.GetBytes(networkSerializationService.Magic)
+				;
 			var pump = outbox.PumpAsync(ctx.RequestAborted);
 			try
 			{
