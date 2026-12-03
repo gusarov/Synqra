@@ -55,6 +55,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	public bool IsCaughtUp => _isCaughtUp;
 
 	/// <inheritdoc />
+	public bool ReloadRequired => false;
+
+	/// <inheritdoc />
 	public event Action? StatusChanged;
 
 	// The probe this connection sent after its HELLO: only the CaughtUp that answers it ends the catch-up.

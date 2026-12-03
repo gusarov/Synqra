@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Net.WebSockets;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -75,6 +76,13 @@ public class EventReplicationConfig
 	/// the correct remote host in deployed environments.
 	/// </summary>
 	public virtual string? Endpoint { get; set; }
+
+	/// <summary>
+	/// This client's build, compared with the build the master names in its HELLO reply: another one sets
+	/// <see cref="IEventReplicationService.ReloadRequired"/> (docs/replication-version.md). Defaults to the entry assembly's
+	/// informational version; null or empty skips the comparison.
+	/// </summary>
+	public virtual string? Build { get; set; } = Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
 
 	/// <summary>
 	/// When set, this client only <i>sends</i> locally-authored events whose

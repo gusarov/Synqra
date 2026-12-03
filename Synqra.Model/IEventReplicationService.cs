@@ -54,7 +54,16 @@ public interface IEventReplicationService
 		}
 	}
 
-	/// <summary>Raised when <see cref="IsOnline"/>, <see cref="IsCaughtUp"/> or <see cref="NextAttemptAt"/> changes, on the replication's own thread.</summary>
+	/// <summary>
+	/// Whether this client must reload onto the master's build (docs/replication-version.md): the master runs another build, maps
+	/// a type this client also maps at another schema version, sent a frame this build cannot read, or names no version at all
+	/// (a master older than this client). Set once, never cleared; its change raises <see cref="StatusChanged"/>. On another build
+	/// with agreeing schemas replication goes on until the host reloads; otherwise the run has halted: nothing more is applied or
+	/// sent and no connection is opened again. The host reloads the page: Synqra core has no Blazor dependency.
+	/// </summary>
+	bool ReloadRequired => false;
+
+	/// <summary>Raised when <see cref="IsOnline"/>, <see cref="IsCaughtUp"/>, <see cref="NextAttemptAt"/> or <see cref="ReloadRequired"/> changes, on the replication's own thread.</summary>
 	event Action? StatusChanged
 	{
 		add

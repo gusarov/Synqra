@@ -1,3 +1,5 @@
+using System.Reflection;
+
 namespace Synqra.Replication.AspNetCore;
 
 /// <summary>
@@ -14,4 +16,10 @@ public sealed class SynqraReplicationEndpointOptions
 	/// the side with the server's logs reports a hung read first. Zero or less turns it off.
 	/// </summary>
 	public TimeSpan BacklogReadTimeout { get; set; } = TimeSpan.FromSeconds(15);
+
+	/// <summary>
+	/// The build this master names in its HELLO reply to a client that asks (docs/replication-version.md): a client on another
+	/// build is asked to reload. Defaults to the entry assembly's informational version; null or empty names none.
+	/// </summary>
+	public string? Build { get; set; } = Assembly.GetEntryAssembly()?.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
 }

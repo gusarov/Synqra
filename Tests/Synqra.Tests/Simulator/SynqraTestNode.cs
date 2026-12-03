@@ -160,6 +160,12 @@ internal class SynqraTestNode
 	/// <summary>Simulator master only: a pause before its HELLO reply, as a master seeding or cutting a snapshot first.</summary>
 	public TimeSpan HelloDelay { get; set; }
 
+	/// <summary>Simulator master only: false makes it a master from before the version reply, which answers every HELLO with the magic alone.</summary>
+	public bool AnswersVersion { get; set; } = true;
+
+	/// <summary>The build this node runs (client) or names in its HELLO reply (master); null keeps the default, the entry assembly's version.</summary>
+	public string? Build { get; init; }
+
 	/// <summary>A Mongo-backed master's store: one instance serves every stream, so a caller enters this node's stream around its use.</summary>
 	IObjectStore? _masterStore;
 
@@ -374,6 +380,10 @@ internal class SynqraTestNode
 				// The real endpoint resolves IProjection from DI and Accepts every inbound event.
 				// This test only asserts socket-level routing, so a do-nothing projection suffices.
 				builder.Services.AddSingleton<IProjection, FakeProjection>();
+			}
+			if (useRealEndpoint)
+			{
+				builder.Services.Configure<SynqraReplicationEndpointOptions>(x => x.Build = Build ?? x.Build); // read at the first connect, after the initializer set Build
 			}
 #endif
 		}
@@ -719,6 +729,7 @@ internal class SynqraTestNode
 		public override Guid? InitialSubscribeStreamId => _node.HelloKind is ReplicationHelloKind.SubscribeTo or ReplicationHelloKind.SubscribeToSnapshot ? _node.StreamId : null;
 		public override bool RequestSnapshot => _node.RequestSnapshot;
 		public override TimeSpan CatchUpTimeout => _node.CatchUpTimeout ?? base.CatchUpTimeout;
+		public override string? Build => _node.Build ?? base.Build;
 		// The master binds 127.0.0.1 only: "localhost" tries ::1 first, and on Windows each refused attempt costs about 2 s.
 		public override string? Endpoint => $"ws://127.0.0.1:{_node.Port}/api/synqra/ws?stream={_node.StreamId:D}";
 	}
