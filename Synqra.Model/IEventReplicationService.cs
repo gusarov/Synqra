@@ -86,8 +86,9 @@ public interface IEventReplicationService
 	Task UnsubscribeAsync(Guid streamId, CancellationToken ct = default);
 
 	/// <summary>
-	/// Raised after one or more incoming server events have been appended to this client's local
-	/// durable event log. This service is transport-only — it does not touch any projection. The
+	/// Raised when this client's local durable event log holds events its owner may not have folded in: one or more
+	/// incoming server events have been appended to it, or another writer of that log appended to it (a second tab of
+	/// the browser, over the log they share), connected or not. This service is transport-only — it does not touch any projection. The
 	/// projection owner (test node / client component) subscribes and brings its stream's projection
 	/// up to date via <see cref="IProjectionKeeper.MaintainAsync"/> (typically through
 	/// <see cref="IProjectionProvider.GetAsync"/>). The signal is stream-agnostic; each owner catches

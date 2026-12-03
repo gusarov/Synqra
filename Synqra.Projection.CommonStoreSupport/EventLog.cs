@@ -11,7 +11,7 @@ namespace Synqra;
 /// <see cref="ServerEventLog"/> keeps a client's proposal (commit order), <see cref="ClientEventLog"/> takes the next
 /// local stamp (arrival order). A stamp from another log is never kept: one log, one clock.
 /// </summary>
-public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage
+public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage
 {
 	readonly IAppendStorage<Event, (Guid Stream, Guid Sequence)> _inner;
 	readonly EventSequencer _sequencer;
@@ -23,6 +23,25 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 	}
 
 	public event Action<IEnumerable<Event>>? EventsCommitted;
+
+	/// <summary>The storage's own signal when several writers share it (browser tabs over one log); otherwise never raised.</summary>
+	public event Action? PeerAppended
+	{
+		add
+		{
+			if (_inner is IPeerAppendStorage shared)
+			{
+				shared.PeerAppended += value;
+			}
+		}
+		remove
+		{
+			if (_inner is IPeerAppendStorage shared)
+			{
+				shared.PeerAppended -= value;
+			}
+		}
+	}
 
 	public Guid ReadWatermark(Guid streamId) => _sequencer.ReadWatermark(streamId);
 

@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging;
+using Microsoft.JSInterop;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Synqra;
@@ -21,6 +22,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	, IJsonMirrorBlobStorage<TKey>
 	, IClearableBlobStorage
 	, IUniqueTagIndex
+	, IPeerAppendBlobStorage
 	where TKey : notnull, IComparable<TKey>
 {
 	private readonly IndexedDbJsInterop _indexedDbInterop;
@@ -36,6 +38,12 @@ internal class IndexedDbBlobStorage<TKey> :
 
 	// The path each metadata key was made from, kept until its record is written: it goes beside the blob as its JSON.
 	private readonly System.Collections.Concurrent.ConcurrentDictionary<TKey, string> _metadataPaths = new();
+
+	// What the page's script calls when another tab appended to this store.
+	private readonly DotNetObjectReference<IndexedDbPeerAppendListener> _peerAppendListener;
+
+	/// <inheritdoc />
+	public event Action? PeerAppended;
 
 	public bool WantsJsonMirror => _options.PopulateDebugJson;
 
@@ -54,6 +62,7 @@ internal class IndexedDbBlobStorage<TKey> :
 		_getKeyFromText = getKeyFromText;
 		_options = options;
 		_databaseName = ComposeDatabaseName(options.DatabaseName, streamPin, storeName);
+		_peerAppendListener = DotNetObjectReference.Create(new IndexedDbPeerAppendListener(() => PeerAppended?.Invoke()));
 		_initTask = new Lazy<Task>(() => AsyncInvoker.InvokeAsync(InitializeAsync()));
 	}
 
@@ -70,6 +79,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	private async Task InitializeAsync()
 	{
 		await _indexedDbInterop.InitializeAsync(_databaseName, _options.ObjectStoreName);
+		await _indexedDbInterop.ListenForPeerAppendsAsync(_databaseName, _storeName, _peerAppendListener);
 	}
 
 	public async ValueTask<byte[]> ReadBlobAsync(TKey key, CancellationToken cancellationToken = default)
@@ -160,7 +170,8 @@ internal class IndexedDbBlobStorage<TKey> :
 	}
 
 	// Every tab of the browser shares this database: the tag check, the check of the partition's tail and the write run in one IndexedDB
-	// transaction (see appendAtTail), so tabs agree on one order and one copy without talking to each other.
+	// transaction (see appendAtTail), so tabs agree on one order and one copy without talking to each other. Once it is in, the
+	// other tabs are told (PeerAppended there).
 	public async ValueTask<TailAppendResult> AppendAtTailAsync(TKey key, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, TKey expectedTail, CancellationToken cancellationToken = default)
 	{
 		await _initTask.Value;
@@ -313,6 +324,7 @@ internal class IndexedDbBlobStorage<TKey> :
 
 	public void Dispose()
 	{
+		_peerAppendListener.Dispose();
 	}
 
 	// Closing the stream's database is the graceful-stop half of a re-login switch: release this
@@ -321,6 +333,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	// only the Event append log uses this — so a close here is a clean per-stream teardown.
 	public async ValueTask DisposeAsync()
 	{
+		_peerAppendListener.Dispose();
 		if (!_initTask.IsValueCreated)
 		{
 			// Never used → no database was ever opened, so there is nothing to close.

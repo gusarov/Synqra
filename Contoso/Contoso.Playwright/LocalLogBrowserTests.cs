@@ -198,6 +198,32 @@ public class LocalLogBrowserTests : BrowserTest
 		Assert.That(await ReadItemsAsync(tabB), Is.EquivalentTo(new[] { "Welcome", "written in tab A", "written in tab B" }));
 	}
 
+	/// <summary>
+	/// With no connection the tabs still share the log: a write in one tab shows in the other, which learns of it from the log
+	/// itself, not from the master.
+	/// </summary>
+	[Test]
+	public async Task Should_show_in_a_tab_another_tabs_write_with_no_connection()
+	{
+		var stream = await CreateServerStreamAsync();
+		var context = await NewContext();
+		var tabA = await context.NewPageAsync();
+		var tabB = await context.NewPageAsync();
+		var socketsOfB = 0;
+		await tabA.RouteWebSocketAsync(ReplicationSocket, _ => { }); // the master never answers either tab
+		await tabB.RouteWebSocketAsync(ReplicationSocket, _ => Interlocked.Increment(ref socketsOfB));
+		await OpenAsync(tabA, stream);
+		await OpenAsync(tabB, stream);
+		await ExpectAsync(tabA, "online", "offline");
+		await ExpectAsync(tabB, "online", "offline");
+
+		await AddItemAsync(tabA, stream, "written with no connection");
+
+		await ExpectAsync(tabB, "item-count", "1");
+		Assert.That(await ReadItemsAsync(tabB), Is.EquivalentTo(new[] { "written with no connection" }));
+		Assert.That(Volatile.Read(ref socketsOfB), Is.EqualTo(1), "tab B heard of the write from the log, not from a new connection's walk of it");
+	}
+
 	// The page's hold (SeedingPage.HoldForTest): a synchronous request the host answers once the test lets the tab go.
 	const string HoldScript =
 		"""
