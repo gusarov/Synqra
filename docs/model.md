@@ -636,11 +636,17 @@ gap is expected.
     catch-up from it sees everything that arrived after it, whoever wrote it and whatever its id. (Keyed by EventId, a
     pushed event whose author's clock sorted before the cursor was skipped until the next reload.) A received event is
     filed under the connection's one subscribed stream: the stream is not on the wire.
-  - **Browser tabs share one log** (IndexedDB, `AddEventStorageBlobIndexedDb`) and never talk to each other: every tab
+  - **Browser tabs share one log** (IndexedDB, `AddEventStorageBlobIndexedDb`) and agree through it alone: every tab
     replicates and appends every pushed event. `BlobEventStorage` (the event layer over `BlobAppendStorage`) makes the
     store decide: an append stamps after the store's tail and lands once per EventId, checked and written in one IndexedDB
     transaction (`ITailAppendBlobStorage`), so tabs agree on one arrival order and one copy. A projection never jumps its
     cursor to its own write's stamp (another tab may have appended just before it): it catches up, stepping over its own.
+  - **A tab's model follows the log, whichever tab wrote to it.** An append that lands is told to the other tabs
+    (`IPeerAppendBlobStorage` → `IPeerAppendStorage`; IndexedDB posts on a BroadcastChannel named after the database and the
+    store, after the transaction commits), and each tab's replication client relays it as `EventsReceived`, so its owner
+    folds the delta in: with no connection as well. The master cannot be the one to tell: a tab's send loop walks the whole
+    log and offers another tab's event itself, so the master's push of it arrives known, and when that tab's copy is the one
+    the master stores, the master pushes it to every socket but that tab's.
   - **A page load reads the browser's log once.** The projection's cold fold is the one full read: the replication client
     seeds its dedup from the store's EventId tags (`IEventIdIndex` over `IUniqueTagIndex`, keys only), the log is read a
     page per IndexedDB transaction (`IBlobStorage.EnumerateBlobsAsync`), and the send loop reads only what follows the last event it passed.

@@ -14,7 +14,8 @@ namespace Synqra.Tests.Syncronization;
 
 /// <summary>
 /// Two tabs of one browser: one shared event log, a replication and a model each. Every tab's send loop walks the whole log, so
-/// it offers the other tab's events to the master as well. Whoever wrote an event, every tab's model folds it in.
+/// it offers the other tab's events to the master as well. Whoever wrote an event, every tab's model folds it in: the log tells
+/// each tab of the other's appends.
 /// </summary>
 internal class SharedLogTabsSyncronizationTests : BaseTest
 {
@@ -83,13 +84,31 @@ internal class SharedLogTabsSyncronizationTests : BaseTest
 		await WaitUntilAsync(() => SubjectsOf(tabB).Contains("written in tab A"), "tab B's model holds tab A's write");
 	}
 
+	/// <summary>Neither tab has a connection: the log alone tells B of A's write.</summary>
+	[Test]
+	public async Task A_tab_folds_another_tabs_event_with_no_connection()
+	{
+		var streamId = Guid.NewGuid();
+		var store = new SharedBrowserLogTests.SharedTailStore();
+		var tabA = new SynqraTestNode(streamId, builder => ShareLog(builder, store)) { Port = ClosedPort };
+		var tabB = new SynqraTestNode(streamId, builder => ShareLog(builder, store)) { Port = ClosedPort };
+		await tabA.Started;
+		await tabB.Started;
+
+		tabA.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "written in tab A" });
+
+		await WaitUntilAsync(() => SubjectsOf(tabB).Contains("written in tab A"), "tab B's model holds tab A's write");
+		await Assert.That(Replication(tabB).FramesSent).IsEqualTo(0);
+	}
+
 	// Nothing listens there: the tab's replication never connects.
 	ushort ClosedPort => 9;
 
-	/// <summary>A tab's host over the browser's one log: its own event storage, the shared store underneath.</summary>
+	/// <summary>A tab's host over the browser's one log: its own event storage and its own connection to the shared store underneath.</summary>
 	void ShareLog(Microsoft.Extensions.Hosting.IHostApplicationBuilder builder, SharedBrowserLogTests.SharedTailStore store)
 	{
-		builder.Services.Replace(ServiceDescriptor.Singleton<IAppendStorage<Event, (Guid Stream, Guid Sequence)>>(sp => new BlobEventStorage(store, sp.GetRequiredService<ISbxSerializerFactory>())));
+		var tab = store.OpenTab();
+		builder.Services.Replace(ServiceDescriptor.Singleton<IAppendStorage<Event, (Guid Stream, Guid Sequence)>>(sp => new BlobEventStorage(tab, sp.GetRequiredService<ISbxSerializerFactory>())));
 	}
 
 	/// <summary>Holds the master's first inbound event until the test lets it through; lets every other one through at once.</summary>

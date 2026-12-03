@@ -11,6 +11,33 @@ const separator = "§";
 // key range (and getKeys) never sees them.
 const tagSuffix = "#tag";
 const openDatabases = new Map();
+// Tabs sharing a store tell each other of their appends: one BroadcastChannel per (database, store), named after both. A post
+// reaches every other tab's channel of that name, never the channel it was posted on.
+const peerChannelPrefix = "synqra-append:";
+const peerChannels = new Map();
+function peerChannel(databaseName, storeName) {
+    if (typeof BroadcastChannel === "undefined") {
+        return null; // nothing to tell the other tabs with: each learns of the append from the master, as before
+    }
+    const name = `${peerChannelPrefix}${databaseName}:${storeName}`;
+    let channel = peerChannels.get(name);
+    if (!channel) {
+        channel = new BroadcastChannel(name);
+        peerChannels.set(name, channel);
+    }
+    return channel;
+}
+// From now on the listener (IndexedDbPeerAppendListener) is told of every append another tab makes to the store.
+export function listenForPeerAppends(databaseName, storeName, listener) {
+    const channel = peerChannel(databaseName, storeName);
+    if (channel) {
+        channel.onmessage = function () {
+            listener.invokeMethodAsync("NotifyPeerAppended").catch(function (error) {
+                console.error(`Synqra: another tab's append to ${storeName} was not told to this tab's storage.`, error);
+            });
+        };
+    }
+}
 function getCompoundKey(storeName, keyText) {
     return `${storeName}${separator}${keyText}`;
 }
@@ -123,6 +150,12 @@ export async function closeDatabase(databaseName) {
         return;
     }
     openDatabases.delete(databaseName);
+    for (const [name, channel] of peerChannels) {
+        if (name.startsWith(`${peerChannelPrefix}${databaseName}:`)) {
+            channel.close();
+            peerChannels.delete(name);
+        }
+    }
     try {
         const opened = await existing;
         opened.db.close();
@@ -198,6 +231,9 @@ export async function appendAtTail(databaseName, objectStoreName, storeName, key
         }
     };
     await completion(transaction);
+    if (outcome === "appended") {
+        peerChannel(databaseName, storeName)?.postMessage(keyText); // committed: the other tabs find it in the store
+    }
     return outcome;
 }
 export async function getBlob(databaseName, objectStoreName, storeName, keyText) {

@@ -182,7 +182,18 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		_stateStore = stateStore;
 		_serializerFactory = serializerFactory;
 		_foldsSnapshots = snapshotFolding is not null;
+		if (storage is IPeerAppendStorage shared)
+		{
+			shared.PeerAppended += RelayPeerAppend;
+		}
 	}
+
+	/// <summary>
+	/// Another writer of the local log (a second tab of the browser) appended to it: the owner folds it in, as it does what the
+	/// master sent. Nothing else tells this tab. Its send loop may offer that event before the master pushes it (the push then
+	/// arrives known), and when this tab's copy is the one the master stores, the master pushes it to every socket but this one.
+	/// </summary>
+	void RelayPeerAppend() => EventsReceived?.Invoke();
 
 	/// <summary>The stream this connection serves; the persisted state is keyed by it.</summary>
 	Guid StreamKey => _config.StreamId ?? _config.InitialSubscribeStreamId ?? default;

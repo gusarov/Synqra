@@ -70,6 +70,13 @@ public class IndexedDbJsInterop : IAsyncDisposable
 		return await module.InvokeAsync<string>("appendAtTail", databaseName, objectStoreName, storeName, keyText, blob.ToArray(), json, uniqueTag, expectedTailText, partitionText);
 	}
 
+	/// <summary>From now on <paramref name="listener"/> is told of every append another tab makes to the store (see appendAtTail).</summary>
+	public async Task ListenForPeerAppendsAsync(string databaseName, string storeName, DotNetObjectReference<IndexedDbPeerAppendListener> listener)
+	{
+		var module = await _moduleTask.Value;
+		await module.InvokeVoidAsync("listenForPeerAppends", databaseName, storeName, listener);
+	}
+
 	public async Task<byte[]?> GetBlobAsync(string databaseName, string objectStoreName, string storeName, string keyText)
 	{
 		var module = await _moduleTask.Value;

@@ -152,6 +152,70 @@ public class SharedBrowserLogTests : TestsStateManagement
 		readonly SortedDictionary<(Guid Stream, Guid Sequence), byte[]> _blobs = new(Comparer<(Guid Stream, Guid Sequence)>.Create((a, b) => a.Stream.CompareBigEndian(b.Stream) is var first && first != 0 ? first : a.Sequence.CompareBigEndian(b.Sequence)));
 		readonly HashSet<string> _tags = [];
 
+		readonly List<Tab> _tabs = [];
+
+		/// <summary>A tab's own connection to the store: it hears of the other tabs' appends, as tabs over one IndexedDB do.</summary>
+		public Tab OpenTab()
+		{
+			var tab = new Tab(this);
+			lock (_tabs)
+			{
+				_tabs.Add(tab);
+			}
+			return tab;
+		}
+
+		void TellOthers(Tab writer)
+		{
+			Tab[] others;
+			lock (_tabs)
+			{
+				others = [.. _tabs.Where(tab => tab != writer)];
+			}
+			foreach (var tab in others)
+			{
+				tab.HearPeerAppend();
+			}
+		}
+
+		/// <summary>One tab's view of the shared store: every read and write is the store's; an append that lands is told to the other tabs.</summary>
+		public sealed class Tab(SharedTailStore store) : ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>, IPeerAppendBlobStorage
+		{
+			public event Action? PeerAppended;
+
+			public void HearPeerAppend() => PeerAppended?.Invoke();
+
+			public async ValueTask<TailAppendResult> AppendAtTailAsync((Guid Stream, Guid Sequence) key, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, (Guid Stream, Guid Sequence) expectedTail, CancellationToken cancellationToken = default)
+			{
+				var outcome = await store.AppendAtTailAsync(key, blob, json, uniqueTag, expectedTail, cancellationToken);
+				if (outcome == TailAppendResult.Appended)
+				{
+					store.TellOthers(this);
+				}
+				return outcome;
+			}
+
+			public ValueTask<(Guid Stream, Guid Sequence)> ReadTailAsync(Guid? partition = null, CancellationToken cancellationToken = default) => store.ReadTailAsync(partition, cancellationToken);
+
+			public IAsyncEnumerable<(Guid Stream, Guid Sequence)> EnumerateKeysAsync(Guid? partition = null, (Guid Stream, Guid Sequence) after = default, CancellationToken cancellationToken = default) => store.EnumerateKeysAsync(partition, after, cancellationToken);
+
+			public IAsyncEnumerable<((Guid Stream, Guid Sequence) Key, byte[] Blob)> EnumerateBlobsAsync(Guid? partition = null, (Guid Stream, Guid Sequence) after = default, CancellationToken cancellationToken = default) => store.EnumerateBlobsAsync(partition, after, cancellationToken);
+
+			public ValueTask<byte[]> ReadBlobAsync((Guid Stream, Guid Sequence) key, CancellationToken cancellationToken = default) => store.ReadBlobAsync(key, cancellationToken);
+
+			public ValueTask WriteBlobAsync((Guid Stream, Guid Sequence) key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default) => store.WriteBlobAsync(key, blob, cancellationToken);
+
+			public ValueTask DeleteBlobAsync((Guid Stream, Guid Sequence) key, CancellationToken cancellationToken = default) => store.DeleteBlobAsync(key, cancellationToken);
+
+			public void RememberMetadataPath((Guid Stream, Guid Sequence) key, string path) => store.RememberMetadataPath(key, path);
+
+			public void Dispose()
+			{
+			}
+
+			public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+		}
+
 		/// <summary>Runs once, inside the next append before its checks: another tab's write landing in between.</summary>
 		public Func<Task>? BeforeNextAppend { get; set; }
 
