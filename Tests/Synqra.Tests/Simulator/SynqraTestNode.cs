@@ -504,7 +504,10 @@ internal class SynqraTestNode
 				// observes the HELLO reply (and reports IsOnline), every subsequent broadcast
 				// is guaranteed to reach it, and none of this can interleave with a concurrent
 				// broadcast SendAsync on the same socket.
-				var magicBytes = BitConverter.GetBytes(networkSerializationService.Magic);
+				var magicBytes = AnswersVersion && ctx.Request.Query["synqra-version"] == "1"
+					? networkSerializationService.CreateHelloReply(Build ?? new EventReplicationConfig().Build)
+					: BitConverter.GetBytes(networkSerializationService.Magic)
+					;
 				await _semaphoreSlim.WaitAsync(ctx.RequestAborted);
 				try
 				{

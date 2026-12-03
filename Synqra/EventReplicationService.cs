@@ -54,8 +54,13 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <inheritdoc />
 	public bool IsCaughtUp => _isCaughtUp;
 
+	volatile bool _reloadRequired;
+
 	/// <inheritdoc />
-	public bool ReloadRequired => false;
+	public bool ReloadRequired => _reloadRequired;
+
+	// Set when the run halts (docs/replication-version.md): nothing more is applied or sent, and no connection is opened again.
+	volatile bool _halted;
 
 	/// <inheritdoc />
 	public event Action? StatusChanged;
@@ -349,7 +354,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 		// One pass per connection. A reader that fails or a socket that closes ends the pass; the next one resumes from the
 		// persisted cursor and offers again what the master has not acknowledged. The service stops only with the host.
-		for (var failures = 0; !_cts.IsCancellationRequested; )
+		for (var failures = 0; !_cts.IsCancellationRequested && !_halted; )
 		{
 			var (wsConnection, cut) = await ConnectAsync();
 			using var abortOnCut = cut.Token.Register(wsConnection.Abort); // a cut connection ends at once: its reader and sends fail, the pass ends
@@ -361,6 +366,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			_catchUpRequest = Guid.CreateVersion7();
 			_snapshotHeader = null; // a snapshot cut short with its connection is asked for again by the next one
 			_snapshotChunks.Clear();
+			// Whether the master's version lets this run go on: nothing but the HELLO is sent before it is known.
+			var versionChecked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
 			async Task Reader()
 			{
@@ -371,21 +378,26 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					IsOnline = false;
 					return;
 				}
-				if (magicBytes.Length != 8)
+				if (magicBytes.Length < 8)
 				{
 					var sb = new System.Text.StringBuilder();
 					new HexDumpWriter().HexDump(magicBytes, s => sb.Append(s), c => sb.Append(c));
-					throw new Exception($"Protocol Negotiation Failed! Received {magicBytes.Length} bytes instead of 8. {Environment.NewLine}{sb}");
+					throw new Exception($"Protocol Negotiation Failed! Received {magicBytes.Length} bytes instead of 8 or more. {Environment.NewLine}{sb}");
 				}
 				var magic = BitConverter.ToUInt64(magicBytes);
 				if (magic != _networkSerializationService.Magic)
 				{
 					throw new Exception($"Protocol Negotiation Failed! Received Magic {magic:X16} instead of {_networkSerializationService.Magic:X16}.");
 				}
-				IsOnline = true; // the master registers the socket before answering HELLO, so from here on broadcasts include this node
-				EmergencyLog.Default.Stage("replication: online");
+				var agreed = CheckMaster(magicBytes);
+				versionChecked.TrySetResult(agreed);
+				if (agreed)
+				{
+					IsOnline = true; // the master registers the socket before answering HELLO, so from here on broadcasts include this node
+					EmergencyLog.Default.Stage("replication: online");
+				}
 				#endregion
-				while (!_cts.IsCancellationRequested)
+				while (agreed && !_cts.IsCancellationRequested)
 				{
 					var bytes = await ReceiveWatchedAsync(wsConnection);
 					if (bytes == null || bytes.Length == 0)
@@ -393,7 +405,11 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 						IsOnline = false;
 						break;
 					}
-					var operation = _networkSerializationService.Deserialize<TransportOperation>(bytes);
+					var operation = ReadOperation(bytes);
+					if (operation is null)
+					{
+						break; // halted at a frame this build cannot read
+					}
 					switch (operation)
 					{
 						case SubscriptionState state:
@@ -528,8 +544,6 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 						(_config.InitialSubscribeStreamId ?? (StreamKey != default ? StreamKey : throw new InvalidOperationException("HelloKind SubscribeTo requires InitialSubscribeStreamId."))).TryWriteBytes(buffer.AsSpan(25, 16));
 					}
 					await wsConnection.SendAsync(new ArraySegment<byte>(buffer, 0, helloSize), WebSocketMessageType.Binary, endOfMessage: true, _cts.Token);
-					// Read by the master after the catch-up, so its answer marks the end of it. Sent before the send loop starts: a socket takes one send at a time.
-					await wsConnection.SendOperationAsync(_networkSerializationService, new CatchUpRequest { RequestId = _catchUpRequest }, _cts.Token);
 				}
 				catch (Exception ex) when (ex is WebSocketException || ex is OperationCanceledException && cut.IsCancellationRequested && !_cts.IsCancellationRequested)
 				{
@@ -543,18 +557,33 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			}
 			#endregion
 			EmergencyLog.Default.Stage($"replication: HELLO sent ({ChooseHelloKind()})");
-			Wake(); // whatever the last run left unacknowledged goes now, not at the next local write
+			// Nothing more is sent before the master's version is checked: a master on other schemas would misread it.
+			await Task.WhenAny(versionChecked.Task, reader);
+			if (versionChecked.Task.IsCompletedSuccessfully && versionChecked.Task.Result)
+			{
+				try
+				{
+					// Read by the master after the catch-up, so its answer marks the end of it. Sent before the send loop starts: a socket takes one send at a time.
+					await wsConnection.SendOperationAsync(_networkSerializationService, new CatchUpRequest { RequestId = _catchUpRequest }, _cts.Token);
+				}
+				catch (Exception ex) when (ex is WebSocketException || ex is OperationCanceledException && cut.IsCancellationRequested && !_cts.IsCancellationRequested)
+				{
+					// The socket broke (or was cut) under the probe: the reader sees it too and ends this connection.
+					EmergencyLog.Default.Log(_cutBy is null ? LogLevel.Error : LogLevel.Information, ex, $"EventReplicationService: the catch-up probe could not be sent{CutNote}; reconnecting.");
+				}
+				Wake(); // whatever the last run left unacknowledged goes now, not at the next local write
+			}
 
 			try
 			{
-				while (!reader.IsCompleted)
+				while (!reader.IsCompleted && !_halted)
 				{
 					await _autoResetEvent.WaitAsync();
 					if (EmergencyLog.Default.IsEnabled(LogLevel.Information)) // the message is built per call; off, nothing is
 					{
 						EmergencyLog.Default.LogInformation($"{GetHashCode():X4} >>> <TRIGGERED LOOP>");
 					}
-					if (_cts.IsCancellationRequested || reader.IsCompleted)
+					if (_cts.IsCancellationRequested || reader.IsCompleted || _halted)
 					{
 						break;
 					}
@@ -679,7 +708,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			}
 			CloseAttempt(cut);
 			failures = connectedAt.Elapsed > TimeSpan.FromSeconds(30) ? 0 : failures + 1; // a connection that held a while was not the problem
-			if (!_cts.IsCancellationRequested)
+			if (!_cts.IsCancellationRequested && !_halted)
 			{
 				await PauseAsync(CalculateBackoff(failures));
 			}
@@ -709,6 +738,98 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	*/
 
 	public void Trigger(Command command, IReadOnlyList<Event> events) => Wake();
+
+	/// <summary>
+	/// Checks the master's HELLO reply (docs/replication-version.md): whether this run may read its frames and send it its own.
+	/// Schemas that disagree, a reply this build cannot read, or a master that names no version halt the run; another build with
+	/// agreeing schemas asks for a reload and goes on.
+	/// </summary>
+	bool CheckMaster(byte[] reply)
+	{
+		if (reply.Length == 8)
+		{
+			Halt("the master names no version: it runs a build from before the version reply, older than this client", null);
+		}
+		else
+		{
+			string? build = null;
+			IReadOnlyList<string>? conflicts = null;
+			try
+			{
+				var pos = 8;
+				var length = ReadVarint(reply, ref pos);
+				build = System.Text.Encoding.UTF8.GetString(reply, pos, length);
+				var record = reply.AsSpan(pos + length);
+				conflicts = record.Length > 0 ? _networkSerializationService.FindSchemaConflicts(record) : [];
+			}
+			catch (Exception ex) when (ex is InvalidDataException or ArgumentException or IndexOutOfRangeException)
+			{
+				Halt("the master's version reply cannot be read by this build", ex);
+			}
+			if (conflicts is { Count: > 0 })
+			{
+				Halt($"the master's schemas disagree with this build's: {string.Join("; ", conflicts)}", null);
+			}
+			else if (conflicts is not null && !string.IsNullOrEmpty(build) && !string.IsNullOrEmpty(_config.Build) && build != _config.Build)
+			{
+				RequireReload($"the master runs build {build}, this client {_config.Build}; its schemas agree, so replication goes on until the host reloads");
+			}
+			else
+			{
+				EmergencyLog.Default.Stage($"replication: the master's version agrees (build {build})");
+			}
+		}
+		return !_halted;
+	}
+
+	/// <summary>The frame as a transport operation, or null once a frame this build cannot read has halted the run: the same bytes fail on every connect, and skipping them would change the graph.</summary>
+	TransportOperation? ReadOperation(byte[] bytes)
+	{
+		TransportOperation? operation = null;
+		try
+		{
+			operation = _networkSerializationService.Deserialize<TransportOperation>(bytes);
+		}
+		catch (Exception ex)
+		{
+			// Any failure to deserialize: this build cannot read the frame (a type only the master maps, say), whatever the cause.
+			Halt($"frame {FramesReceived + 1} ({bytes.Length} bytes) cannot be read by this build", ex);
+		}
+		return operation;
+	}
+
+	// Ends the run for good: nothing more is applied or sent and no connection is opened again; the host reloads onto the master's build.
+	void Halt(string reason, Exception? cause)
+	{
+		_halted = true;
+		EmergencyLog.Default.LogWarning(cause, $"EventReplicationService: halted, {reason}.");
+		RequireReload(reason);
+	}
+
+	void RequireReload(string reason)
+	{
+		if (!_reloadRequired)
+		{
+			_reloadRequired = true;
+			EmergencyLog.Default.LogWarning($"EventReplicationService: a reload onto the master's build is required: {reason}.");
+			StatusChanged?.Invoke();
+		}
+	}
+
+	int ReadVarint(byte[] buffer, ref int pos)
+	{
+		var value = 0;
+		var shift = 0;
+		byte b;
+		do
+		{
+			b = buffer[pos++];
+			value |= (b & 0x7F) << shift;
+			shift += 7;
+		}
+		while ((b & 0x80) != 0);
+		return value;
+	}
 
 	/// <summary>
 	/// The HELLO kind this connection announces: the configured one, or a snapshot request when this client is fully cold (no
@@ -930,7 +1051,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			var cut = OpenAttempt();
 			try
 			{
-				await socket.ConnectAsync(_config.ResolveEndpointUri(), cut.Token);
+				await socket.ConnectAsync(_config.ResolveEndpointUri().AddVersionQuery(), cut.Token);
 				_wsConnection = socket;
 				_networkSerializationService.Reinitialize();
 				// Not online yet: that is declared only after the HELLO handshake completes,
