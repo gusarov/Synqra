@@ -633,6 +633,36 @@ public class LinksTests
 		await Assert.That(ex!.Message).Contains("ILinkIndex");
 	}
 
+	/// <summary>
+	/// A reader holds a node, then its delete lands (a replicated delete folded on another thread): the node has no links left, and
+	/// navigating it says so. It asked the store for the deleted node's id and threw "not attached" (StreamSnapshotSyncronizationTests on CI).
+	/// </summary>
+	[Test]
+	public async Task Should_navigate_no_links_from_a_node_deleted_while_held()
+	{
+		var sp = BuildServices();
+		var store = ResolveStore(sp);
+		var parent = AddNode(store, "parent");
+		var child = AddNode(store, "child");
+		parent.Children.Add(child);
+		var id = store.GetId(parent);
+		var node = store.TypeMetadataProvider.GetTypeMetadata(typeof(TestGraphNode));
+
+		await store.SubmitCommandAsync(new DeleteComponentCommand
+		{
+			TargetTypeId = node.TypeId,
+			CollectionId = node.CollectionId,
+			TargetId = id,
+			ComponentTypeId = node.TypeId,
+			ComponentId = id,
+		});
+
+		await Assert.That(parent.Children.Count).IsEqualTo(0);
+		await Assert.That(parent.Children.ToList()).IsEmpty();
+		await Assert.That(parent.WeightedChildren.Count).IsEqualTo(0);
+		await Assert.That(child.Parent).IsNull();
+	}
+
 	[Test]
 	public async Task Should_throw_a_clear_error_when_the_non_generic_GetCollection_is_called_for_a_link_type()
 	{

@@ -35,17 +35,15 @@ public abstract class LinkNavCollectionBase<TItem, TLink> : ICollection<TItem>, 
 
 	ILinkIndex? Index => Store as ILinkIndex;
 
+	// A node deleted while a reader holds it has no links left (its delete removed them): asking its id threw.
 	IEnumerable<TLink> IncidentLinks()
 	{
-		var index = Index;
-		if (index is null)
+		if (Index is { } index && Store.TryGetId(_owner, out var ownerId))
 		{
-			yield break;
-		}
-		var ownerId = OwnerId;
-		foreach (var link in index.LinksAt(ownerId, _selfEnd, typeof(TLink)))
-		{
-			yield return (TLink)link;
+			foreach (var link in index.LinksAt(ownerId, _selfEnd, typeof(TLink)))
+			{
+				yield return (TLink)link;
+			}
 		}
 	}
 

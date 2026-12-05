@@ -314,6 +314,11 @@ public class SqliteStore : IObjectStore
 		throw new NotImplementedException();
 	}
 
+	public bool TryGetId(object model, out Guid id)
+	{
+		throw new NotImplementedException();
+	}
+
 	public async Task SubmitCommandAsync(ISynqraCommand newCommand, CommandSubmissionOptions? options = null)
 	{
 	}
