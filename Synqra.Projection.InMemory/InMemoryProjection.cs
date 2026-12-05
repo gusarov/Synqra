@@ -387,6 +387,12 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 		return GetId(model, null, GetMode.RequiredId);
 	}
 
+	public bool TryGetId(object model, out Guid id)
+	{
+		id = GetId(model, null, GetMode.TryGet);
+		return id != default;
+	}
+
 	internal Guid GetId(object model, StoreCollection? collection, GetMode mode)
 	{
 #if NET8_0_OR_GREATER

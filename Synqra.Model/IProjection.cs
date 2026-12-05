@@ -36,6 +36,9 @@ public interface IObjectStore
 	/// <returns></returns>
 	Guid GetId(object model); // this is required to implement for unlimited capabilities
 
+	/// <summary>The model's id while this store tracks it; false for one it does not (never attached, or deleted since).</summary>
+	bool TryGetId(object model, out Guid id);
+
 	ISynqraCollection GetCollection(Type type, string? collectionName = null); // this is required to implement for unlimited capabilities
 
 	// [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicProperties)]

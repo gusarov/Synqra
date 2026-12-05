@@ -216,6 +216,12 @@ public static class FileSynqraExtensions
 			return GetId(model, null, GetMode.RequiredId);
 		}
 
+		public bool TryGetId(object model, out Guid id)
+		{
+			id = GetId(model, null, GetMode.TryGet);
+			return id != default;
+		}
+
 		internal Guid GetId(object model, FileObjectCollection? collection, GetMode mode)
 		{
 #if NET8_0_OR_GREATER

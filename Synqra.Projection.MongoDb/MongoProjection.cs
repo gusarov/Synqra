@@ -251,6 +251,13 @@ public sealed partial class MongoProjection : IObjectStore, IProjection, ILinkIn
 		throw new InvalidOperationException("The object is not attached to this MongoProjection.");
 	}
 
+	public bool TryGetId(object model, out Guid id)
+	{
+		var found = _byModel.TryGetValue(model, out var tracked);
+		id = found ? tracked!.Id : default;
+		return found;
+	}
+
 	/// <summary>
 	/// Resolves an entity by id: the tracked instance if this process already holds it, otherwise its
 	/// root component loaded from Mongo (one query on the shared Components collection by <c>_id</c> +
