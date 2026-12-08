@@ -25,4 +25,16 @@ public interface IEventLog : IAppendStorage<Event, (Guid Stream, Guid Sequence)>
 			}
 		}
 	}
+
+	/// <summary>One object's events in its stream, strictly after <paramref name="after"/>, in log order; this default reads the whole stream.</summary>
+	async IAsyncEnumerable<Event> ReadTargetAsync(Guid streamId, Guid targetId, Guid after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
+	{
+		await foreach (var ev in ReadStreamAsync(streamId, after, cancellationToken))
+		{
+			if (ev is SingleObjectEvent single && single.TargetId == targetId)
+			{
+				yield return ev;
+			}
+		}
+	}
 }
