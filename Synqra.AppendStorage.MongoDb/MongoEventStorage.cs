@@ -1,6 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using MongoDB.Bson;
 using MongoDB.Driver;
 
 namespace Synqra.AppendStorage.MongoDb;
@@ -12,10 +13,11 @@ namespace Synqra.AppendStorage.MongoDb;
 /// again is a no-op. The <see cref="ServerEventLog"/> over it stamps the sequence; registered by
 /// <see cref="MongoEventStorageExtensions.AddMongoEventStorage"/>.
 /// </summary>
-public sealed class MongoEventStorage : IAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventStreamReader, IEventLookup
+public sealed class MongoEventStorage : IAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventStreamReader, IEventTargetReader, IEventLookup
 {
 	const string IdField = "_id";
 	const string StreamField = MongoEventClassMaps.StreamIdField;
+	const string TargetField = EventLogIndexes.TargetIdField;
 
 	readonly IMongoCollection<Event> _collection;
 	readonly ILogger _logger;
@@ -106,6 +108,26 @@ public sealed class MongoEventStorage : IAppendStorage<Event, (Guid Stream, Guid
 		var filter = after == default
 			? filters.Eq(StreamField, streamId)
 			: filters.And(filters.Eq(StreamField, streamId), filters.Gt(IdField, after));
+		using var cursor = await _collection.Find(filter).Sort(Builders<Event>.Sort.Ascending(IdField)).ToCursorAsync(cancellationToken);
+		while (await cursor.MoveNextAsync(cancellationToken))
+		{
+			foreach (var ev in cursor.Current)
+			{
+				yield return ev;
+			}
+		}
+	}
+
+	/// <summary>One object's events after a cursor, on the (_sid, TargetId, _id) index: the stream is never scanned.</summary>
+	public async IAsyncEnumerable<Event> ReadTargetAsync(Guid streamId, Guid targetId, Guid after = default, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+	{
+		await _indexes.Value;
+		var filters = Builders<Event>.Filter;
+		var filter = filters.And(filters.Eq(StreamField, streamId), filters.Eq(TargetField, (BsonValue)new BsonBinaryData(targetId, GuidRepresentation.Standard))); // TargetId is mapped on the subclasses, so the base map cannot name its serializer
+		if (after != default)
+		{
+			filter = filters.And(filter, filters.Gt(IdField, after));
+		}
 		using var cursor = await _collection.Find(filter).Sort(Builders<Event>.Sort.Ascending(IdField)).ToCursorAsync(cancellationToken);
 		while (await cursor.MoveNextAsync(cancellationToken))
 		{

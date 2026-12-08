@@ -183,6 +183,21 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 	public IAsyncEnumerable<Event> ReadStreamAsync(Guid streamId, Guid after = default, CancellationToken cancellationToken = default)
 		=> _inner is IEventStreamReader reader ? reader.ReadStreamAsync(streamId, after, cancellationToken) : ReadKeyRangeAsync(streamId, after, cancellationToken);
 
+	/// <summary>One object's events: through the storage's index when it has one (<see cref="IEventTargetReader"/>), else filtered from its stream.</summary>
+	public IAsyncEnumerable<Event> ReadTargetAsync(Guid streamId, Guid targetId, Guid after = default, CancellationToken cancellationToken = default)
+		=> _inner is IEventTargetReader reader ? reader.ReadTargetAsync(streamId, targetId, after, cancellationToken) : FilterTargetAsync(streamId, targetId, after, cancellationToken);
+
+	async IAsyncEnumerable<Event> FilterTargetAsync(Guid streamId, Guid targetId, Guid after, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+	{
+		await foreach (var ev in ReadStreamAsync(streamId, after, cancellationToken))
+		{
+			if (ev is SingleObjectEvent single && single.TargetId == targetId)
+			{
+				yield return ev;
+			}
+		}
+	}
+
 	// Safe without a bound: the in-memory storage deserializes nothing, and SBX/JSON-lines storages hold one stream each.
 	async IAsyncEnumerable<Event> ReadKeyRangeAsync(Guid streamId, Guid after, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
 	{

@@ -101,14 +101,14 @@ public class MongoAppendStorageTests : BaseTest
 	}
 
 	// A regular, payload-light core event that carries an assertable value, on this test's stream unless one is given.
-	ObjectPropertyChangedEvent Change(Guid id, string value, Guid streamId = default)
+	ObjectPropertyChangedEvent Change(Guid id, string value, Guid streamId = default, Guid target = default)
 	{
 		return new ObjectPropertyChangedEvent
 		{
 			EventId = id,
 			CommandId = GuidExtensions.CreateVersion7(),
 			StreamId = streamId == default ? _stream : streamId,
-			TargetId = Guid.NewGuid(),
+			TargetId = target == default ? Guid.NewGuid() : target,
 			TargetTypeId = Guid.NewGuid(),
 			CollectionId = Guid.NewGuid(),
 			PropertyName = "Name",
@@ -271,6 +271,31 @@ public class MongoAppendStorageTests : BaseTest
 
 		await Assert.That(read.Count).IsEqualTo(1);
 		await Assert.That((string?)((ObjectPropertyChangedEvent)read[0]).NewValue).IsEqualTo("mine");
+	}
+
+	[Test]
+	public async Task Should_M44_a_target_read_returns_only_that_objects_events_after_the_cursor()
+	{
+		var storage = Storage();
+		var target = Guid.NewGuid();
+		var other = Guid.NewGuid();
+		var first = Change(GuidExtensions.CreateVersion7(), "1", target: target);
+		await storage.AppendAsync(first);
+		await storage.AppendAsync(Change(GuidExtensions.CreateVersion7(), "x", target: other));
+		var second = Change(GuidExtensions.CreateVersion7(), "2", target: target);
+		await storage.AppendAsync(second);
+		// the same object in another stream is another stream's history
+		await storage.AppendAsync(Change(GuidExtensions.CreateVersion7(), "elsewhere", Guid.NewGuid(), target));
+
+		var all = await storage.ReadTargetAsync(_stream, target).Select(ev => ev.EventId).ToListAsync();
+		var tail = await storage.ReadTargetAsync(_stream, target, first.SequenceId).Select(ev => ev.EventId).ToListAsync();
+
+		await Assert.That(all).IsEquivalentTo(new[] { first.EventId, second.EventId });
+		await Assert.That(tail).IsEquivalentTo(new[] { second.EventId });
+		var url = new MongoUrl(_connectionString);
+		var names = await (await new MongoClient(url).GetDatabase(url.DatabaseName).GetCollection<BsonDocument>("Event").Indexes.ListAsync())
+			.ToListAsync();
+		await Assert.That(names.Select(index => index["name"].AsString)).Contains("sid_target_id");
 	}
 
 	[Test]
