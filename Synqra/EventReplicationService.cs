@@ -83,6 +83,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	volatile bool _cutCounted;
 	// Since when the reader waits for a frame (a Stopwatch timestamp), or 0 while it handles one: the catch-up watchdog's clock.
 	long _waitingSince;
+	// Since when the current attempt waits for its HELLO reply (a Stopwatch timestamp), or 0 once it came: ReconnectNow's clock until then.
+	long _attemptSince;
 	// Whether this connection's HELLO asked for a snapshot whose end or decline has not arrived yet.
 	volatile bool _awaitingSnapshot;
 	// Since when this connection's liveness probe waits for an answer (a Stopwatch timestamp), or 0 when none does: any frame answers it.
@@ -381,6 +383,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			{
 				#region HELLO
 				var magicBytes = await ReceiveWatchedAsync(wsConnection);
+				Volatile.Write(ref _attemptSince, 0);
 				if (magicBytes == null || magicBytes.Length == 0)
 				{
 					IsOnline = false;
@@ -1097,7 +1100,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		var attempt = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
 		_cutBy = null;
 		_cutCounted = false;
-		Volatile.Write(ref _waitingSince, Stopwatch.GetTimestamp());
+		var now = Stopwatch.GetTimestamp();
+		Volatile.Write(ref _waitingSince, now);
+		Volatile.Write(ref _attemptSince, now);
 		lock (_reconnectGate)
 		{
 			_attempt = attempt;
@@ -1128,6 +1133,19 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			var since = Volatile.Read(ref _waitingSince);
 			return since == 0 ? TimeSpan.Zero : Stopwatch.GetElapsedTime(since);
+		}
+	}
+
+	/// <summary>
+	/// The silence ReconnectNow judges: from the attempt's start until the HELLO reply, then <see cref="Silence"/>. The reader's own
+	/// clock starts when it begins waiting, which a loaded runner reached 1.6 s after the master took the socket (CI 16173).
+	/// </summary>
+	TimeSpan ReconnectSilence
+	{
+		get
+		{
+			var since = Volatile.Read(ref _attemptSince);
+			return since == 0 ? Silence : Stopwatch.GetElapsedTime(since);
 		}
 	}
 
@@ -1163,10 +1181,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		// Cancelled under the gate: CloseAttempt takes the gate before it disposes, so nothing cancelled here is disposed yet.
 		lock (_reconnectGate)
 		{
-			var dead = _pause is not null || !IsCaughtUp && Silence >= _config.ReconnectSilence;
+			var dead = _pause is not null || !IsCaughtUp && ReconnectSilence >= _config.ReconnectSilence;
 			if (dead)
 			{
-				EmergencyLog.Default.Stage($"replication: reconnect requested (online: {IsOnline}, frames {ConnectionFrames}, silent {Silence.TotalSeconds:F1} s)");
+				EmergencyLog.Default.Stage($"replication: reconnect requested (online: {IsOnline}, frames {ConnectionFrames}, silent {ReconnectSilence.TotalSeconds:F1} s)");
 				_reconnectAtOnce = true;
 				if (_pause is { } pause)
 				{
@@ -1239,9 +1257,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>Receives the next frame, telling the catch-up watchdog how long this connection has been waiting for it.</summary>
 	async Task<byte[]?> ReceiveWatchedAsync(WebSocket ws)
 	{
-		// A clock already running goes on: the attempt's, until the HELLO reply. A reader started late restarted it, and a master
-		// that never replied looked fresh to ReconnectNow (CI 16173, AOT under load).
-		Interlocked.CompareExchange(ref _waitingSince, Stopwatch.GetTimestamp(), 0);
+		Volatile.Write(ref _waitingSince, Stopwatch.GetTimestamp());
 		var bytes = await ReceiveFullMessageAsync(ws, _cts.Token);
 		Volatile.Write(ref _waitingSince, 0); // handling a frame is not silence: a slow local store never cuts the connection
 		Volatile.Write(ref _probeSince, 0); // the master is there: a probe waiting is answered
