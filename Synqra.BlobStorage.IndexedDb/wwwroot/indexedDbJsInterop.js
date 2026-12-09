@@ -54,6 +54,12 @@ function completion(transaction) {
         transaction.onabort = () => reject(transaction.error ?? new Error("IndexedDB transaction aborted"));
     });
 }
+// A read's result, handed over once its transaction has finished: whatever runs on a result handed over in the request's own
+// callback runs while the transaction is still open, and every other tab's writer to the store waits for it.
+async function finished(transaction, read) {
+    const [result] = await Promise.all([read, completion(transaction)]);
+    return result;
+}
 export function initialize(databaseName, objectStoreName) {
     let existing = openDatabases.get(databaseName);
     if (!existing) {
@@ -188,8 +194,8 @@ function tailRange(storeName, partitionText) {
 // The last key of the partition (of the store when partitionText is null), or null when it holds none.
 export async function getTailKey(databaseName, objectStoreName, storeName, partitionText) {
     const opened = await initialize(databaseName, objectStoreName);
-    return await new Promise((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise((resolve, reject) => {
         const request = transaction.objectStore(opened.objectStoreName).openKeyCursor(tailRange(storeName, partitionText), "prev");
         request.onsuccess = function () {
             const cursor = request.result;
@@ -198,7 +204,7 @@ export async function getTailKey(databaseName, objectStoreName, storeName, parti
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 // One readwrite transaction: IndexedDB runs readwrite transactions on a store one at a time, across tabs too, so
 // the check and the write cannot interleave with another writer's. Returns "appended", "duplicate" (the tag is
@@ -238,8 +244,8 @@ export async function appendAtTail(databaseName, objectStoreName, storeName, key
 }
 export async function getBlob(databaseName, objectStoreName, storeName, keyText) {
     const opened = await initialize(databaseName, objectStoreName);
-    return await new Promise((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise((resolve, reject) => {
         const collection = transaction.objectStore(opened.objectStoreName);
         const request = collection.get(getCompoundKey(storeName, keyText));
         request.onsuccess = function () {
@@ -253,12 +259,12 @@ export async function getBlob(databaseName, objectStoreName, storeName, keyText)
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 export async function getKeys(databaseName, objectStoreName, storeName, fromKeyText, fromExclusive = false, pageSize = 1024) {
     const opened = await initialize(databaseName, objectStoreName);
-    return await new Promise((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise((resolve, reject) => {
         const collection = transaction.objectStore(opened.objectStoreName);
         const prefix = `${storeName}${separator}`;
         const startKey = fromKeyText !== undefined && fromKeyText !== null
@@ -287,15 +293,15 @@ export async function getKeys(databaseName, objectStoreName, storeName, fromKeyT
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 // One page of records in one readonly transaction, packed into a single buffer so the whole page crosses to .NET as one
 // byte array: per record a 4-byte little-endian key length, the key's UTF-8, a 4-byte blob length, the blob. Reading
 // a log with getKeys + one getBlob per key costs a transaction per record (minutes for a 14k-event browser log).
 export async function getBlobsPage(databaseName, objectStoreName, storeName, fromKeyText, fromExclusive = false, pageSize = 1024) {
     const opened = await initialize(databaseName, objectStoreName);
-    return await new Promise((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise((resolve, reject) => {
         const collection = transaction.objectStore(opened.objectStoreName);
         const prefix = `${storeName}${separator}`;
         const hasFrom = fromKeyText !== undefined && fromKeyText !== null;
@@ -344,13 +350,13 @@ export async function getBlobsPage(databaseName, objectStoreName, storeName, fro
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 // One readonly transaction, one request (getAllKeys): up to pageSize key texts of the store after the key, no values read.
 export async function getKeyPage(databaseName, objectStoreName, storeName, fromKeyText, fromExclusive = false, pageSize = 4096) {
     const opened = await initialize(databaseName, objectStoreName);
-    return await new Promise((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise((resolve, reject) => {
         const collection = transaction.objectStore(opened.objectStoreName);
         const prefix = `${storeName}${separator}`;
         const hasFrom = fromKeyText !== undefined && fromKeyText !== null;
@@ -362,7 +368,7 @@ export async function getKeyPage(databaseName, objectStoreName, storeName, fromK
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 export async function deleteByKey(databaseName, objectStoreName, storeName, keyText) {
     const opened = await initialize(databaseName, objectStoreName);
