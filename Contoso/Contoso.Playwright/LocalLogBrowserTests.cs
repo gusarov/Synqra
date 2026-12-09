@@ -191,7 +191,8 @@ public class LocalLogBrowserTests : BrowserTest
 		// Awaited after the release: the hold freezes tab B, and a click waits for its page to settle.
 		var click = tabB.GetByTestId("btnAdd").ClickAsync();
 		await PostAsync($"api/streams/{stream:D}/hold/held"); // tab B's write is in the log and in its model; its replication is not told yet
-		await AddItemAsync(tabA, stream, "written in tab A");
+		// Tab B's hold holds up no write of tab A's: Chromium lets it through only once it aborts tab B's transaction, a minute on.
+		await AddItemAsync(tabA, stream, "written in tab A").WaitAsync(TimeSpan.FromSeconds(30));
 		await PostAsync($"api/streams/{stream:D}/hold/release");
 		await click;
 
