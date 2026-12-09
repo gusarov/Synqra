@@ -1151,7 +1151,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	/// <inheritdoc />
 	/// <remarks>
-	/// Acts only while the connection looks dead: during a pause, or not caught up with nothing heard for two seconds, counted from
+	/// Acts only while the connection looks dead: during a pause, or not caught up with nothing heard for
+	/// <see cref="EventReplicationConfig.ReconnectSilence"/> (two seconds), counted from
 	/// the attempt's start until the HELLO reply and from the last frame after it. A master still seeding or cutting a snapshot
 	/// before its HELLO, and a catch-up still receiving, are left alone. A caught-up connection is asked whether its master is still
 	/// there, and cut when no frame answers within <see cref="EventReplicationConfig.HeartbeatTimeout"/>: after a sleep or a network
@@ -1162,7 +1163,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		// Cancelled under the gate: CloseAttempt takes the gate before it disposes, so nothing cancelled here is disposed yet.
 		lock (_reconnectGate)
 		{
-			var dead = _pause is not null || !IsCaughtUp && Silence >= TimeSpan.FromSeconds(2);
+			var dead = _pause is not null || !IsCaughtUp && Silence >= _config.ReconnectSilence;
 			if (dead)
 			{
 				EmergencyLog.Default.Stage($"replication: reconnect requested (online: {IsOnline}, frames {ConnectionFrames}, silent {Silence.TotalSeconds:F1} s)");
@@ -1238,7 +1239,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>Receives the next frame, telling the catch-up watchdog how long this connection has been waiting for it.</summary>
 	async Task<byte[]?> ReceiveWatchedAsync(WebSocket ws)
 	{
-		Volatile.Write(ref _waitingSince, Stopwatch.GetTimestamp());
+		// A clock already running goes on: the attempt's, until the HELLO reply. A reader started late restarted it, and a master
+		// that never replied looked fresh to ReconnectNow (CI 16173, AOT under load).
+		Interlocked.CompareExchange(ref _waitingSince, Stopwatch.GetTimestamp(), 0);
 		var bytes = await ReceiveFullMessageAsync(ws, _cts.Token);
 		Volatile.Write(ref _waitingSince, 0); // handling a frame is not silence: a slow local store never cuts the connection
 		Volatile.Write(ref _probeSince, 0); // the master is there: a probe waiting is answered

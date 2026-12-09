@@ -140,6 +140,9 @@ internal class SynqraTestNode
 	/// <summary>A client's catch-up watchdog; null keeps the configured default.</summary>
 	public TimeSpan? CatchUpTimeout { get; init; }
 
+	/// <summary>The silence after which a client's ReconnectNow takes a connection not caught up for dead; null keeps the configured default.</summary>
+	public TimeSpan? ReconnectSilence { get; init; }
+
 	/// <summary>A client's liveness probe once caught up: the silence before it asks, and how long it waits for an answer; null keeps the configured default.</summary>
 	public TimeSpan? HeartbeatInterval { get; init; }
 
@@ -748,6 +751,7 @@ internal class SynqraTestNode
 		public override Guid? InitialSubscribeStreamId => _node.HelloKind is ReplicationHelloKind.SubscribeTo or ReplicationHelloKind.SubscribeToSnapshot ? _node.StreamId : null;
 		public override bool RequestSnapshot => _node.RequestSnapshot;
 		public override TimeSpan CatchUpTimeout => _node.CatchUpTimeout ?? base.CatchUpTimeout;
+		public override TimeSpan ReconnectSilence => _node.ReconnectSilence ?? base.ReconnectSilence;
 		public override string? Build => _node.Build ?? base.Build;
 		public override TimeSpan HeartbeatInterval => _node.HeartbeatInterval ?? base.HeartbeatInterval;
 		public override TimeSpan HeartbeatTimeout => _node.HeartbeatTimeout ?? base.HeartbeatTimeout;

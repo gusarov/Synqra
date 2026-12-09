@@ -130,14 +130,18 @@ internal class ReconnectSyncronizationTests : BaseTest
 		}
 	}
 
-	/// <summary>A master that prepares its HELLO reply (seeding, cutting a snapshot) is left alone for its first two seconds.</summary>
+	/// <summary>
+	/// A master that prepares its HELLO reply (seeding, cutting a snapshot) is left alone within <see cref="EventReplicationConfig.ReconnectSilence"/>.
+	/// The silence is the client's own clock, from its attempt's start: this test sets it past the HELLO's delay, since the moment it
+	/// asks says nothing of that clock on a loaded runner (CI 16173 asked 2 s after it started).
+	/// </summary>
 	[Test]
 	public async Task Should_leave_a_master_preparing_its_hello_alone_when_asked_to_reconnect()
 	{
 		var streamId = Guid.NewGuid();
 		var nodeMaster = new SynqraTestNode(streamId, builder => { }, masterHost: true) { HelloDelay = TimeSpan.FromSeconds(3) };
 		await nodeMaster.Started;
-		var nodeA = new SynqraTestNode(streamId, builder => { }) { Port = nodeMaster.Port };
+		var nodeA = new SynqraTestNode(streamId, builder => { }) { Port = nodeMaster.Port, ReconnectSilence = TimeSpan.FromMinutes(1) };
 		await nodeA.Started;
 		try
 		{

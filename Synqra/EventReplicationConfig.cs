@@ -77,6 +77,12 @@ public class EventReplicationConfig
 	/// </summary>
 	public virtual TimeSpan HeartbeatInterval { get; set; } = TimeSpan.FromSeconds(15);
 
+	/// <summary>
+	/// How long a connection not caught up yet must have heard nothing before <see cref="IEventReplicationService.ReconnectNow"/> takes
+	/// it for dead, counted from the attempt's start until the HELLO reply: a master seeding or cutting a snapshot is left alone this long.
+	/// </summary>
+	public virtual TimeSpan ReconnectSilence { get; set; } = TimeSpan.FromSeconds(2);
+
 	/// <summary>How long that question may go unanswered before the connection is taken for dead and opened again from the watermark.</summary>
 	public virtual TimeSpan HeartbeatTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
