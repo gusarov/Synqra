@@ -1,3 +1,4 @@
+using Synqra.AppendStorage;
 using Synqra.Tests.SampleModels.Syncronization;
 using Synqra.Tests.Simulator;
 using Synqra.Tests.TestHelpers;
@@ -105,7 +106,7 @@ internal class BacklogReplaySyncronizationTests : BaseTest
 			}
 		};
 		await WaitUntilAsync(() => Task.FromResult(replicationC.IsCaughtUp), "C is caught up");
-		var heldWhenCaughtUp = await CountEventsAsync(nodeC); // the reader appends each frame before it takes the next
+		var heldWhenCaughtUp = await CountEventsAsync(nodeC); // the reader stores what it read before it handles the CaughtUp
 
 		await Assert.That(framesWhenCaughtUp).IsEqualTo(total);
 		await Assert.That(heldWhenCaughtUp).IsEqualTo(total);
@@ -233,6 +234,109 @@ internal class BacklogReplaySyncronizationTests : BaseTest
 	/// the first frame, a reload mid-replay then asked for the delta after the tail, and the events in between (47 nodes
 	/// written through the MCP connector) never came again.
 	/// </summary>
+	/// <summary>
+	/// A backlog is stored in runs: an append per event (two IndexedDB transactions each in a browser) held a warm tab to ~140 events a
+	/// second on prod, six minutes for a 50k-event backlog (Quotaly WI 525). Every event still lands, once.
+	/// </summary>
+	[Test]
+	public async Task Should_store_a_backlog_in_runs_not_one_event_at_a_time()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = new SynqraTestNode(streamId, builder => { }, masterHost: true, useRealEndpoint: true);
+		await nodeMaster.Started;
+		var nodeA = new SynqraTestNode(streamId, builder => { }) { Port = nodeMaster.Port };
+		await nodeA.Started;
+		await WaitForOnlineAsync(nodeA);
+		var collectionA = nodeA.StoreContext.GetCollection<SampleTaskModel>();
+		for (var i = 0; i < 150; i++)
+		{
+			collectionA.Add(new SampleTaskModel { Subject = $"task {i}" });
+		}
+		await WaitUntilAsync(async () => await CountEventsAsync(nodeMaster) >= 300, "A's writes reach the master");
+		var total = await CountWhenSettledAsync(nodeMaster);
+
+		var log = new RecordingLog();
+		var nodeC = new SynqraTestNode(streamId, builder => builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log)) { Port = nodeMaster.Port };
+		await nodeC.Started;
+		IEventReplicationService replicationC = nodeC.Host.Services.GetRequiredService<EventReplicationService>();
+		await WaitUntilAsync(() => Task.FromResult(replicationC.IsCaughtUp), "C is caught up");
+
+		await Assert.That(log.Count).IsEqualTo(total);
+		await Assert.That(log.Writes).IsLessThanOrEqualTo(total / 10).Because($"{total} events in {log.Writes} writes");
+	}
+
+	/// <summary>A client's log in memory that counts its writes: one per append, one per batch.</summary>
+	sealed class RecordingLog : IAppendStorage<Event, (Guid, Guid)>
+	{
+		readonly SortedDictionary<(Guid, Guid), Event> _events = new(Comparer<(Guid, Guid)>.Create((a, b) => a.Item1.CompareBigEndian(b.Item1) is var first && first != 0 ? first : a.Item2.CompareBigEndian(b.Item2)));
+
+		public int Writes { get; private set; }
+
+		public int Count
+		{
+			get
+			{
+				lock (_events)
+				{
+					return _events.Count;
+				}
+			}
+		}
+
+		public Task AppendAsync(Event item, CancellationToken cancellationToken = default)
+		{
+			Writes++;
+			Add(item);
+			return Task.CompletedTask;
+		}
+
+		public Task AppendBatchAsync(IEnumerable<Event> items, CancellationToken cancellationToken = default)
+		{
+			Writes++;
+			foreach (var item in items)
+			{
+				Add(item);
+			}
+			return Task.CompletedTask;
+		}
+
+		void Add(Event item)
+		{
+			lock (_events)
+			{
+				_events.Add((item.StreamId, item.SequenceId), item);
+			}
+		}
+
+		public Task<Event> GetAsync((Guid, Guid) key, CancellationToken cancellationToken = default)
+		{
+			lock (_events)
+			{
+				return Task.FromResult(_events[key]);
+			}
+		}
+
+		public async IAsyncEnumerable<Event> GetAllAsync((Guid, Guid) from = default, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+		{
+			List<Event> after;
+			lock (_events)
+			{
+				after = [.. _events.Where(e => from == default || _events.Comparer.Compare(e.Key, from) > 0).Select(e => e.Value)];
+			}
+			foreach (var ev in after)
+			{
+				await Task.Yield();
+				yield return ev;
+			}
+		}
+
+		public void Dispose()
+		{
+		}
+
+		public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+	}
+
 	[Test]
 	public async Task Should_resume_an_interrupted_replay_without_a_hole()
 	{

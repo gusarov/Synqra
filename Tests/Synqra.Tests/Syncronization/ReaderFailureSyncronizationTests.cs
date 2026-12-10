@@ -41,6 +41,19 @@ internal class ReaderFailureSyncronizationTests : BaseTest
 		await WaitUntilAsync(() => Task.FromResult(log.Failed), "A's log refused the pushed event once");
 		await WaitUntilAsync(() => Task.FromResult(log.Count > 0), "A receives the event again over a new connection");
 		await WaitUntilAsync(() => Task.FromResult(nodeA.StoreContext.IsOnline()), "A is online again");
+		// Every event of the write, the refused one too: a received event that was not stored is not known, and is taken when resent.
+		var written = await CountEventsAsync(nodeB);
+		await WaitUntilAsync(() => Task.FromResult(log.Count == written), $"A holds all {written} events of the write");
+	}
+
+	async Task<int> CountEventsAsync(SynqraTestNode node)
+	{
+		var count = 0;
+		await foreach (var _ in node.Events.GetAllAsync())
+		{
+			count++;
+		}
+		return count;
 	}
 
 	async Task WaitUntilAsync(Func<Task<bool>> condition, string what)
