@@ -100,7 +100,8 @@ internal class MasterVersionSyncronizationTests : BaseTest
 		try
 		{
 			writer.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "before the unknown type" });
-			await WaitUntilAsync(async () => await CountEventsAsync(master) > 0, "the write is in the master's stream");
+			// The write is a command and its component: read the stream once the component is in, or it lands after the unknown one.
+			await WaitUntilAsync(async () => (await ReadEventsAsync(master)).OfType<ComponentAddedEvent>().Any(), "the write is in the master's stream");
 			var known = await ReadEventsAsync(master);
 			var unknown = new ComponentAddedEvent
 			{
