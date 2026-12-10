@@ -71,6 +71,13 @@ function completion(transaction: IDBTransaction): Promise<void> {
     });
 }
 
+// A read's result, handed over once its transaction has finished: whatever runs on a result handed over in the request's own
+// callback runs while the transaction is still open, and every other tab's writer to the store waits for it.
+async function finished<T>(transaction: IDBTransaction, read: Promise<T>): Promise<T> {
+    const [result] = await Promise.all([read, completion(transaction)]);
+    return result;
+}
+
 export function initialize(databaseName: string, objectStoreName: string): Promise<OpenDb> {
     let existing = openDatabases.get(databaseName);
     if (!existing) {
@@ -229,8 +236,8 @@ export async function getTailKey(
 ): Promise<string | null> {
     const opened = await initialize(databaseName, objectStoreName);
 
-    return await new Promise<string | null>((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise<string | null>((resolve, reject) => {
         const request = transaction.objectStore(opened.objectStoreName).openKeyCursor(tailRange(storeName, partitionText), "prev");
         request.onsuccess = function () {
             const cursor = request.result;
@@ -239,7 +246,7 @@ export async function getTailKey(
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 
 // One readwrite transaction: IndexedDB runs readwrite transactions on a store one at a time, across tabs too, so
@@ -297,8 +304,8 @@ export async function getBlob(
 ): Promise<Uint8Array | number[] | null> {
     const opened = await initialize(databaseName, objectStoreName);
 
-    return await new Promise<Uint8Array | number[] | null>((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise<Uint8Array | number[] | null>((resolve, reject) => {
         const collection = transaction.objectStore(opened.objectStoreName);
         const request = collection.get(getCompoundKey(storeName, keyText));
 
@@ -315,7 +322,7 @@ export async function getBlob(
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 
 export async function getKeys(
@@ -328,8 +335,8 @@ export async function getKeys(
 ): Promise<string[]> {
     const opened = await initialize(databaseName, objectStoreName);
 
-    return await new Promise<string[]>((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise<string[]>((resolve, reject) => {
         const collection = transaction.objectStore(opened.objectStoreName);
         const prefix = `${storeName}${separator}`;
         const startKey = fromKeyText !== undefined && fromKeyText !== null
@@ -363,7 +370,7 @@ export async function getKeys(
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 
 // One page of records in one readonly transaction, packed into a single buffer so the whole page crosses to .NET as one
@@ -379,8 +386,8 @@ export async function getBlobsPage(
 ): Promise<Uint8Array> {
     const opened = await initialize(databaseName, objectStoreName);
 
-    return await new Promise<Uint8Array>((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise<Uint8Array>((resolve, reject) => {
         const collection = transaction.objectStore(opened.objectStoreName);
         const prefix = `${storeName}${separator}`;
         const hasFrom = fromKeyText !== undefined && fromKeyText !== null;
@@ -434,7 +441,7 @@ export async function getBlobsPage(
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 
 // One readonly transaction, one request (getAllKeys): up to pageSize key texts of the store after the key, no values read.
@@ -448,8 +455,8 @@ export async function getKeyPage(
 ): Promise<string[]> {
     const opened = await initialize(databaseName, objectStoreName);
 
-    return await new Promise<string[]>((resolve, reject) => {
-        const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
+    return await finished(transaction, new Promise<string[]>((resolve, reject) => {
         const collection = transaction.objectStore(opened.objectStoreName);
         const prefix = `${storeName}${separator}`;
         const hasFrom = fromKeyText !== undefined && fromKeyText !== null;
@@ -463,7 +470,7 @@ export async function getKeyPage(
         request.onerror = function () {
             reject(request.error);
         };
-    });
+    }));
 }
 
 export async function deleteByKey(
