@@ -249,9 +249,10 @@ internal class BacklogReplaySyncronizationTests : BaseTest
 		await WaitUntilAsync(async () => await CountEventsAsync(nodeMaster) >= 20, "the writes reach the master");
 		var total = await CountWhenSettledAsync(nodeMaster);
 
-		// C's run ends while the state of its first frame is being saved: it holds that frame's event and the cursor it persisted.
+		// C's run ends while the state of its first run of frames is being saved: it holds those events and the cursor it persisted.
+		// Runs of five: the whole backlog would otherwise be stored as one run before the first save.
 		var interrupted = new InterruptingStateStore();
-		var nodeC = new SynqraTestNode(streamId, builder => builder.Services.AddSingleton<IEventReplicationStateStore>(interrupted)) { Port = nodeMaster.Port };
+		var nodeC = new SynqraTestNode(streamId, builder => builder.Services.AddSingleton<IEventReplicationStateStore>(interrupted)) { Port = nodeMaster.Port, ReceivedRunLimit = 5, };
 		await nodeC.Started;
 		await interrupted.FirstWatermarkSave.Task.WaitAsync(TimeSpan.FromMilliseconds(PropagationTimeoutMs));
 		var heldByC = await CountEventsAsync(nodeC);

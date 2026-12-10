@@ -110,7 +110,9 @@ public class SbxNetworkSerializationService : INetworkSerializationService
 
 	ArraySegment<byte> SerializeFrame<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicProperties)] T>(T obj, ArraySegment<byte> buffer)
 	{
-		Reinitialize(); // This is temporary to improve stability during initial development. Actual idea is to allow stateful serializers
+		// Every frame starts from the serializer's snapshot: strings are interned per frame. A reset, not new serializers: three built
+		// per frame, every type mapped again, took ~2 ms a frame in the browser, most of a backlog's time (WI 525).
+		_sbxSerializerSender.Reset();
 
 		// The caller's buffer is the first try unless an earlier frame outgrew its size; a frame that outgrows it comes back
 		// in a larger array of its own. Every overflow is a thrown exception, so each size is outgrown only once.
@@ -123,6 +125,7 @@ public class SbxNetworkSerializationService : INetworkSerializationService
 		EmergencyLog.Default.DebugHexDump(span);
 
 		var pos2 = 0;
+		_sbxSerializerSenderVerify.Reset();
 		var des = _sbxSerializerSenderVerify.Deserialize<T>(span, ref pos2);
 		var json2 = JsonSerializer.Serialize(des, AppJsonContext.Default.TransportOperation);
 		EmergencyLog.Default.Debug($"°8 SBX Verify: {des}{Environment.NewLine}{json2}");
@@ -152,7 +155,7 @@ public class SbxNetworkSerializationService : INetworkSerializationService
 
 	T DeserializeFrame<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors | DynamicallyAccessedMemberTypes.PublicProperties)] T>(ReadOnlySpan<byte> bytes)
 	{
-		Reinitialize(); // This is temporary to improve stability during initial development. Actual idea is to allow stateful serializers
+		_sbxSerializerReceiver.Reset(); // see SerializeFrame
 
 		int pos = 0;
 		var des = _sbxSerializerReceiver.Deserialize<T>(bytes, ref pos);

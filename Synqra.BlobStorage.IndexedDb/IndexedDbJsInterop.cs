@@ -70,6 +70,13 @@ public class IndexedDbJsInterop : IAsyncDisposable
 		return await module.InvokeAsync<string>("appendAtTail", databaseName, objectStoreName, storeName, keyText, blob.ToArray(), json, uniqueTag, expectedTailText, partitionText);
 	}
 
+	/// <summary>One transaction for a run of records: "tailMoved" alone, or "appended" / "duplicate" per record (see appendBatchAtTail).</summary>
+	public async Task<string[]> AppendBatchAtTailAsync(string databaseName, string objectStoreName, string storeName, string[] keyTexts, byte[][] blobs, string?[] jsons, string[] uniqueTags, string? expectedTailText, string? partitionText)
+	{
+		var module = await _moduleTask.Value;
+		return await module.InvokeAsync<string[]>("appendBatchAtTail", databaseName, objectStoreName, storeName, keyTexts, blobs, jsons, uniqueTags, expectedTailText, partitionText);
+	}
+
 	/// <summary>From now on <paramref name="listener"/> is told of every append another tab makes to the store (see appendAtTail).</summary>
 	public async Task ListenForPeerAppendsAsync(string databaseName, string storeName, DotNetObjectReference<IndexedDbPeerAppendListener> listener)
 	{

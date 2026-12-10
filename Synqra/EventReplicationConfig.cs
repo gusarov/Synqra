@@ -99,6 +99,12 @@ public class EventReplicationConfig
 	public virtual TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(15);
 
 	/// <summary>
+	/// The most received events a client stores as one run: a backlog is appended in runs (one IndexedDB transaction each), each
+	/// stored once the socket has nothing more buffered or once it is this long. One event at a time held a backlog to ~140 a second.
+	/// </summary>
+	public virtual int ReceivedRunLimit { get; set; } = 500;
+
+	/// <summary>
 	/// Full WebSocket endpoint URI for the replication master. When set, overrides the default
 	/// <c>ws://localhost:{Port}/api/synqra/ws</c> construction so the WASM client can connect to
 	/// the correct remote host in deployed environments.

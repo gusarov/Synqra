@@ -30,4 +30,31 @@ public interface ITailAppendBlobStorage<TKey> : IBlobStorage<TKey>
 	/// <paramref name="expectedTail"/> (default: the partition is empty) and no record carries <paramref name="uniqueTag"/>.
 	/// </summary>
 	ValueTask<TailAppendResult> AppendAtTailAsync(TKey key, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, TKey expectedTail, CancellationToken cancellationToken = default);
+
+	/// <summary>
+	/// <see cref="AppendAtTailAsync"/> for a run of records with ascending keys in one partition, after <paramref name="expectedTail"/>:
+	/// one result per record, <see cref="TailAppendResult.Appended"/> or <see cref="TailAppendResult.Duplicate"/> (left out), and
+	/// <see cref="TailAppendResult.TailMoved"/> for every record from the first one the tail moved under (none of those is written).
+	/// A storage that writes the run in one transaction moves the tail for all of it or for none; this default writes one at a time.
+	/// </summary>
+	async ValueTask<IReadOnlyList<TailAppendResult>> AppendBatchAtTailAsync(IReadOnlyList<TailAppendRecord<TKey>> records, TKey expectedTail, CancellationToken cancellationToken = default)
+	{
+		var results = new TailAppendResult[records.Count];
+		var tail = expectedTail;
+		var moved = false;
+		for (var i = 0; i < records.Count; i++)
+		{
+			var record = records[i];
+			results[i] = moved ? TailAppendResult.TailMoved : await AppendAtTailAsync(record.Key, record.Blob, record.Json, record.UniqueTag, tail, cancellationToken);
+			moved = results[i] == TailAppendResult.TailMoved;
+			if (results[i] == TailAppendResult.Appended)
+			{
+				tail = record.Key;
+			}
+		}
+		return results;
+	}
 }
+
+/// <summary>One record of <see cref="ITailAppendBlobStorage{TKey}.AppendBatchAtTailAsync"/>.</summary>
+public readonly record struct TailAppendRecord<TKey>(TKey Key, ReadOnlyMemory<byte> Blob, string? Json, string UniqueTag);

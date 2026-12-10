@@ -179,14 +179,43 @@ internal class IndexedDbBlobStorage<TKey> :
 		// The tail checked is the key's own partition's.
 		var partitionText = key is ValueTuple<Guid, Guid> filed ? PartitionTextOf(filed.Item1) : null;
 		var outcome = await _indexedDbInterop.AppendAtTailAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key), blob, json, uniqueTag, expectedTailText, partitionText);
-		return outcome switch
-		{
-			"appended" => TailAppendResult.Appended,
-			"duplicate" => TailAppendResult.Duplicate,
-			"tailMoved" => TailAppendResult.TailMoved,
-			_ => throw new InvalidOperationException($"IndexedDB appendAtTail returned an unknown outcome '{outcome}'."),
-		};
+		return ReadOutcome(outcome);
 	}
+
+	// One transaction for the run: the tail is checked once, each tag on its own (see appendBatchAtTail).
+	public async ValueTask<IReadOnlyList<TailAppendResult>> AppendBatchAtTailAsync(IReadOnlyList<TailAppendRecord<TKey>> records, TKey expectedTail, CancellationToken cancellationToken = default)
+	{
+		IReadOnlyList<TailAppendResult> results = [];
+		if (records.Count > 0)
+		{
+			await _initTask.Value;
+			var expectedTailText = Equals(expectedTail, default(TKey)) ? null : _getKeyFromItem(expectedTail);
+			var partitionText = records[0].Key is ValueTuple<Guid, Guid> filed ? PartitionTextOf(filed.Item1) : null;
+			var outcomes = await _indexedDbInterop.AppendBatchAtTailAsync(
+				  _databaseName
+				, _options.ObjectStoreName
+				, _storeName
+				, records.Select(x => _getKeyFromItem(x.Key)).ToArray()
+				, records.Select(x => x.Blob.ToArray()).ToArray()
+				, records.Select(x => x.Json).ToArray()
+				, records.Select(x => x.UniqueTag).ToArray()
+				, expectedTailText
+				, partitionText
+				);
+			results = outcomes is ["tailMoved"]
+				? records.Select(_ => TailAppendResult.TailMoved).ToArray()
+				: outcomes.Select(ReadOutcome).ToArray();
+		}
+		return results;
+	}
+
+	TailAppendResult ReadOutcome(string outcome) => outcome switch
+	{
+		"appended" => TailAppendResult.Appended,
+		"duplicate" => TailAppendResult.Duplicate,
+		"tailMoved" => TailAppendResult.TailMoved,
+		_ => throw new InvalidOperationException($"IndexedDB appendAtTail returned an unknown outcome '{outcome}'."),
+	};
 
 	public async ValueTask DeleteBlobAsync(TKey key, CancellationToken cancellationToken = default)
 	{

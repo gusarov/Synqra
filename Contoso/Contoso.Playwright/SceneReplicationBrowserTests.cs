@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.Http.Json;
 using Microsoft.Playwright;
 using Microsoft.Playwright.TestAdapter;
@@ -74,6 +75,41 @@ public class SceneReplicationBrowserTests : BrowserTest
 		await WaitReadyAsync(page);
 		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
 		Assert.That(await ReadCounterAsync(page, "snapshots"), Is.EqualTo(0), "a warm browser resumes from its watermark");
+	}
+
+	// ---------------------------------------------------------------- a warm load behind a large backlog
+
+	/// <summary>
+	/// A browser away for days resumes from its watermark, and what the master wrote meanwhile arrives as one backlog. On prod a
+	/// 50k-event backlog took the owner's tab six minutes at 139 events a second (WI 525): every frame built three new serializers,
+	/// and every event took its own IndexedDB transactions and its own send pass. The rate is taken over the replay alone, from the
+	/// first frame to the master's CaughtUp, so a slow page load does not count: here ~300 a second before, ~1800 after.
+	/// </summary>
+	[Test]
+	public async Task A_warm_browser_takes_a_large_backlog_at_a_rate_worth_waiting_for()
+	{
+		var stream = Guid.NewGuid();
+		await BuildOnServerAsync(stream, "history", 20);
+		var page = await (await NewContext()).NewPageAsync();
+		await OpenAsync(page, stream);
+		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
+		await page.GotoAsync("about:blank"); // away while the master writes
+
+		await BuildOnServerAsync(stream, "backlog", 1000); // ~5k events
+		await page.GotoAsync(ComposeSceneUrl(stream));
+		await Expect(page.GetByTestId("frames")).Not.ToHaveTextAsync("0", new() { Timeout = 60_000, }); // a WASM start, then the first frames
+		var clock = Stopwatch.StartNew();
+		var first = await ReadCounterAsync(page, "frames");
+		await Expect(page.GetByTestId("caught-up")).ToHaveTextAsync("caught up", new() { Timeout = 120_000, });
+		var seconds = clock.Elapsed.TotalSeconds;
+		var frames = await ReadCounterAsync(page, "frames");
+		var rate = (frames - first) / seconds;
+		TestContext.Out.WriteLine($"backlog: {frames} frames, {frames - first} of them in {seconds:F1} s: {rate:F0} a second");
+
+		Assert.That(await ReadCounterAsync(page, "snapshots"), Is.EqualTo(0), "a warm browser resumes from its watermark");
+		Assert.That(frames, Is.GreaterThan(5_000), "the backlog, and only the backlog");
+		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
+		Assert.That(rate, Is.GreaterThan(600), "events a second while the backlog arrives");
 	}
 
 	// ---------------------------------------------------------------- both

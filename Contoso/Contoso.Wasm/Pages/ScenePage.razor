@@ -29,6 +29,8 @@ else
         <dd data-testid="snapshots">@Replication.SnapshotsLoaded</dd>
         <dt>Event frames received this load</dt>
         <dd data-testid="frames">@Replication.FramesReceived</dd>
+        <dt>Caught up</dt>
+        <dd data-testid="caught-up">@(Replication.IsCaughtUp ? "caught up" : "catching up")</dd>
         <dt>Nodes</dt>
         <dd data-testid="node-count">@NodeCount</dd>
     </dl>
@@ -73,6 +75,7 @@ else
     private int _nodes = 12;
     private string _rename = "renamed";
     private string? _error;
+    private bool _foldWhenCaughtUp;
 
     private int NodeCount => _projection?.GetCollection<ContosoSceneNode>().Count() ?? 0;
 
@@ -83,14 +86,37 @@ else
             _projection = (ContosoInMemoryProjection)await ProjectionProvider.GetAsync(SeedingStream.StreamId);
             _projection.CommandProcessed += OnCommandProcessed;
             Replication.EventsReceived += OnEventsReceived;
+            Replication.StatusChanged += OnStatusChanged;
             _statusRefresh = new Timer(_ => _ = InvokeAsync(StateHasChanged), null, 250, 250); // the connection state is polled
         }
     }
 
     private void OnCommandProcessed(object? sender, EventArgs args) => _ = InvokeAsync(StateHasChanged);
 
-    // What the server sent is in the log (a snapshot first, on a cold load): the provider folds it into the projection.
-    private void OnEventsReceived() => _ = InvokeAsync(async () =>
+    // What the server sent is in the log (a snapshot first, on a cold load): the provider folds it into the projection. A backlog is
+    // folded once it is in, as Quotaly's scene does: a fold per frame re-reads the log every time.
+    private void OnEventsReceived()
+    {
+        if (Replication is { IsOnline: true, IsCaughtUp: false })
+        {
+            _foldWhenCaughtUp = true;
+        }
+        else
+        {
+            _ = FoldAsync();
+        }
+    }
+
+    private void OnStatusChanged()
+    {
+        if (_foldWhenCaughtUp && Replication is not { IsOnline: true, IsCaughtUp: false })
+        {
+            _foldWhenCaughtUp = false;
+            _ = FoldAsync();
+        }
+    }
+
+    private Task FoldAsync() => InvokeAsync(async () =>
     {
         await ProjectionProvider.GetAsync(SeedingStream.StreamId);
         StateHasChanged();
@@ -123,6 +149,7 @@ else
     {
         _statusRefresh?.Dispose();
         Replication.EventsReceived -= OnEventsReceived;
+        Replication.StatusChanged -= OnStatusChanged;
         if (_projection is not null)
         {
             _projection.CommandProcessed -= OnCommandProcessed;
