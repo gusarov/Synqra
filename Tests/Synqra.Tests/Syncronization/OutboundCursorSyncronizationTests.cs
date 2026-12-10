@@ -329,6 +329,9 @@ internal class OutboundCursorSyncronizationTests : BaseTest
 		nodeB.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "B's own write" });
 		var own = (await EventIdsAsync(nodeB.Events)).Except(history).ToHashSet();
 		await WaitUntilAsync(async () => (await EventIdsAsync(nodeMaster.Events)).IsSupersetOf(own), "B's own write reaches the master");
+		// The master may store a frame before B's send returns and counts it: wait for the count, then for anything more.
+		await WaitUntilAsync(() => Task.FromResult(Replication(nodeB).FramesSent >= own.Count), "B counts the frames it sent");
+		await Task.Delay(1000);
 		await Assert.That(Replication(nodeB).FramesSent).IsEqualTo(own.Count).Because("only B's own events are sent");
 	}
 

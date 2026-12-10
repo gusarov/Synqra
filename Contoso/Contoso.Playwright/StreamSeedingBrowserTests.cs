@@ -22,8 +22,26 @@ public class StreamSeedingBrowserTests : BrowserTest
 
 	readonly HttpClient _server = new() { BaseAddress = new Uri(Environment.GetEnvironmentVariable("SYNQRA_CONTOSO_TEST_HOST") is { Length: > 0 } host ? host : "http://localhost:5063/") };
 
+	// BrowserTest records its contexts in a plain List: browsers opened side by side corrupt it, and its teardown meets a null.
+	readonly SemaphoreSlim _contextGate = new(1, 1);
+
 	[TearDown]
 	public void DisposeServerClient() => _server.Dispose();
+
+	async Task<IBrowserContext> NewContextOneAtATimeAsync()
+	{
+		IBrowserContext context;
+		await _contextGate.WaitAsync();
+		try
+		{
+			context = await NewContext();
+		}
+		finally
+		{
+			_contextGate.Release();
+		}
+		return context;
+	}
 
 	// ---------------------------------------------------------------- the creators seed, once
 
@@ -432,7 +450,7 @@ public class StreamSeedingBrowserTests : BrowserTest
 
 	async Task<IPage> OpenFreshAsync(Guid stream)
 	{
-		var page = await (await NewContext()).NewPageAsync();
+		var page = await (await NewContextOneAtATimeAsync()).NewPageAsync();
 		await OpenAsync(page, stream);
 		return page;
 	}
