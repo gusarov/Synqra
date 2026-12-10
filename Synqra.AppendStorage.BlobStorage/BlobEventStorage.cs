@@ -80,6 +80,61 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 	}
 
 	/// <summary>
+	/// Over a tail-append store: the run is stamped after the store's tail in its order and written in one call (one IndexedDB
+	/// transaction), where <see cref="AppendAsync"/> per event took two round trips each; what another writer's moved tail left
+	/// unwritten is stamped again after the new tail. An event whose EventId is stored already is not written again. The run is
+	/// one stream's.
+	/// </summary>
+	public override async Task AppendBatchAsync(IEnumerable<Event> items, CancellationToken cancellationToken = default)
+	{
+		if (_tailAppend is null)
+		{
+			await base.AppendBatchAsync(items, cancellationToken);
+		}
+		else
+		{
+			await PrepareAsync(cancellationToken);
+			var pending = items as IReadOnlyList<Event> ?? items.ToArray();
+			var attempts = 0;
+			while (pending.Count > 0)
+			{
+				if (++attempts > 1)
+				{
+					EmergencyLog.Default.Stage($"log: the tail moved under a run of {pending.Count} events, attempt {attempts}");
+				}
+				var streamId = pending[0].StreamId;
+				var tail = await _tailAppend.ReadTailAsync(streamId, cancellationToken);
+				_stamps.CreateVersion7OrApprove(tail.Sequence); // the clock follows the stream's tail, whichever writer put it there
+				var records = new TailAppendRecord<(Guid Stream, Guid Sequence)>[pending.Count];
+				for (var i = 0; i < pending.Count; i++)
+				{
+					var item = pending[i];
+					if (item.StreamId != streamId)
+					{
+						throw new InvalidOperationException($"BlobEventStorage: a run appended at the tail is one stream's; event {item.EventId} is {item.StreamId}'s, not {streamId}'s.");
+					}
+					item.SequenceId = _stamps.CreateVersion7();
+					records[i] = new((item.StreamId, item.SequenceId), Serialize(item), JsonMirrorOf(item), item.EventId.ToString("N"));
+				}
+				var results = await _tailAppend.AppendBatchAtTailAsync(records, tail, cancellationToken);
+				var moved = new List<Event>();
+				for (var i = 0; i < pending.Count; i++)
+				{
+					if (results[i] == TailAppendResult.Appended)
+					{
+						Attach(pending[i]);
+					}
+					else if (results[i] == TailAppendResult.TailMoved)
+					{
+						moved.Add(pending[i]);
+					}
+				}
+				pending = moved;
+			}
+		}
+	}
+
+	/// <summary>
 	/// The EventIds held: over a tail-append store they are its unique tags, read by key alone (one event's tag is its
 	/// EventId); otherwise every event is read.
 	/// </summary>

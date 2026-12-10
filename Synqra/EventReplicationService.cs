@@ -269,6 +269,20 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 	}
 
+	/// <summary>Appends a run the master sent, one stream's stretch at a time: a log's batch is one stream's.</summary>
+	async Task AppendArrivedAsync(Event[] events)
+	{
+		var start = 0;
+		for (var i = 1; i <= events.Length; i++)
+		{
+			if (i == events.Length || events[i].StreamId != events[start].StreamId)
+			{
+				await _storage.AppendBatchAsync(new ArraySegment<Event>(events, start, i - start), _cts.Token);
+				start = i;
+			}
+		}
+	}
+
 	HashSet<Guid> _skipSet = new HashSet<Guid>();
 	LinkedList<Guid> _skipList = new LinkedList<Guid>();
 
@@ -378,6 +392,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			_snapshotChunks.Clear();
 			// Whether the master's version lets this run go on: nothing but the HELLO is sent before it is known.
 			var versionChecked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+			// The events read and not yet stored (Accept, StoreArrivedAsync): the new ones, the furthest resume point and the frame count.
+			var arrived = new List<Event>();
+			var arrivedWatermark = default(Guid);
+			var arrivedFrames = 0;
 
 			async Task Reader()
 			{
@@ -410,13 +428,23 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				#endregion
 				while (agreed && !_cts.IsCancellationRequested)
 				{
-					var bytes = await ReceiveWatchedAsync(wsConnection);
+					var receiving = ReceiveWatchedAsync(wsConnection);
+					if (!receiving.IsCompleted || arrivedFrames >= Math.Max(1, _config.ReceivedRunLimit))
+					{
+						await StoreArrivedAsync(); // nothing more is buffered: what came is stored while the next frame is awaited
+					}
+					var bytes = await receiving;
 					if (bytes == null || bytes.Length == 0)
 					{
+						await StoreArrivedAsync();
 						IsOnline = false;
 						break;
 					}
 					var operation = ReadOperation(bytes);
+					if (operation is not EventEnvelope)
+					{
+						await StoreArrivedAsync(); // operations are handled in the order they came: an ack, a snapshot or CaughtUp follows the events before it
+					}
 					if (operation is null)
 					{
 						break; // halted at a frame this build cannot read
@@ -431,7 +459,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							ConfirmNamedStream(state);
 							break;
 						case EventEnvelope envelope:
-							await ReceiveAsync(envelope);
+							Accept(envelope);
 							break;
 						case EventAccepted accepted:
 							// Acks arrive in the order the events were sent, so the latest one is the cursor.
@@ -484,7 +512,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			// resume point on the envelope is the cursor; it only ever moves forward, and it is persisted as it moves, after the
 			// event is in the local log. The frame's own sequence caps it here as well: a master from before per-frame resume
 			// points sends the tail on every backlog frame, and a run ending mid-replay would resume past what it never got.
-			async Task ReceiveAsync(EventEnvelope envelope)
+			// An event is accepted as it is read and stored with the run that arrived with it (StoreArrivedAsync).
+			void Accept(EventEnvelope envelope)
 			{
 				FramesReceived++;
 				ConnectionFrames++;
@@ -511,27 +540,53 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					known = !added || covered;
 					_heldByMaster.Add(ev.EventId);
 				}
-				if (!known && !_ended)
-				{
-					ev.StreamId = StreamOf(ev);
-					await _storage.AppendAsync(ev); // the local log stamps its own arrival order over the server's sequence
-					if (EmergencyLog.Default.IsEnabled(LogLevel.Information)) // the message is built per call; off, nothing is
-					{
-						EmergencyLog.Default.LogInformation($"{GetHashCode():X4} <<< {ev}");
-					}
-				}
-				if (resumePoint.CompareBigEndian(_eventReplicationState.ServerWatermark) > 0)
-				{
-					_eventReplicationState.ServerWatermark = resumePoint;
-					await SaveStateAsync();
-				}
 				if (!known)
 				{
-					EventsReceived?.Invoke(); // the owner folds the delta in through the keeper
+					ev.StreamId = StreamOf(ev);
+					arrived.Add(ev);
 				}
-				// The send loop steps over it and saves the cursor past it in this run: the held set dies with the run, so a page
-				// that wrote nothing sent everything it received back on its next load (pr1246: 5326 events, a 23 s warm load).
-				Wake();
+				if (resumePoint.CompareBigEndian(arrivedWatermark) > 0)
+				{
+					arrivedWatermark = resumePoint;
+				}
+				arrivedFrames++;
+			}
+
+			// The run accepted since the last store, in one append (one IndexedDB transaction): an append, a cursor save and a send pass
+			// per event held a backlog to ~140 events a second (WI 525: a 50k-event backlog took six minutes). Stored once the socket
+			// has nothing more buffered, before any other operation is handled, at ReceivedRunLimit events, and when the connection ends.
+			async Task StoreArrivedAsync()
+			{
+				if (arrivedFrames > 0)
+				{
+					var events = arrived.ToArray();
+					var watermark = arrivedWatermark;
+					arrived.Clear();
+					arrivedFrames = 0;
+					if (events.Length > 0 && !_ended)
+					{
+						await AppendArrivedAsync(events); // the local log stamps its own arrival order over the server's sequence
+						if (EmergencyLog.Default.IsEnabled(LogLevel.Information)) // the message is built per call; off, nothing is
+						{
+							foreach (var ev in events)
+							{
+								EmergencyLog.Default.LogInformation($"{GetHashCode():X4} <<< {ev}");
+							}
+						}
+					}
+					if (watermark.CompareBigEndian(_eventReplicationState.ServerWatermark) > 0)
+					{
+						_eventReplicationState.ServerWatermark = watermark;
+						await SaveStateAsync();
+					}
+					if (events.Length > 0)
+					{
+						EventsReceived?.Invoke(); // the owner folds the delta in through the keeper
+					}
+					// The send loop steps over them and saves the cursor past them in this run: the held set dies with the run, so a page
+					// that wrote nothing sent everything it received back on its next load (pr1246: 5326 events, a 23 s warm load).
+					Wake();
+				}
 			}
 
 			#region HELLO

@@ -296,6 +296,58 @@ export async function appendAtTail(
     return outcome;
 }
 
+// appendAtTail for a run of records in one readwrite transaction: the tail is checked once, each record's tag on its own.
+// Keys ascend and all lie in one partition, after expectedTail. Returns "tailMoved" (nothing written) or one outcome per
+// record, "appended" or "duplicate" (its tag is stored already; it is left out). One transaction for a backlog of a
+// thousand events, where one each held a replay to about 140 events a second (WI 525).
+export async function appendBatchAtTail(
+    databaseName: string,
+    objectStoreName: string,
+    storeName: string,
+    keyTexts: string[],
+    blobs: (Uint8Array | number[])[],
+    jsons: (string | null)[],
+    uniqueTags: string[],
+    expectedTail: string | null | undefined,
+    partitionText?: string | null
+): Promise<string[]> {
+    const opened = await initialize(databaseName, objectStoreName);
+    const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
+    const collection = transaction.objectStore(opened.objectStoreName);
+    const tagStoreName = `${storeName}${tagSuffix}`;
+    const outcomes: string[] = keyTexts.map(() => "appended");
+    let tailMoved = false;
+
+    const tailRequest = collection.openKeyCursor(tailRange(storeName, partitionText), "prev");
+    tailRequest.onsuccess = function () {
+        const cursor = tailRequest.result;
+        const tail = cursor ? String(cursor.primaryKey).substring(storeName.length + separator.length) : null;
+        if (tail !== (expectedTail ?? null)) {
+            tailMoved = true;
+        } else {
+            keyTexts.forEach((keyText, i) => {
+                const tagKey = getCompoundKey(tagStoreName, uniqueTags[i]);
+                const tagRequest = collection.getKey(tagKey);
+                tagRequest.onsuccess = function () {
+                    if (tagRequest.result !== undefined) {
+                        outcomes[i] = "duplicate";
+                    } else {
+                        collection.add({ compoundKey: getCompoundKey(storeName, keyText), storeName, keyText, bin: blobs[i], json: jsons[i] ?? undefined });
+                        collection.add({ compoundKey: tagKey, storeName: tagStoreName, keyText: uniqueTags[i], bin: new Uint8Array(0), json: keyText });
+                    }
+                };
+            });
+        }
+    };
+
+    await completion(transaction);
+    const appended = !tailMoved && outcomes.some(x => x === "appended");
+    if (appended) {
+        peerChannel(databaseName, storeName)?.postMessage(keyTexts[keyTexts.length - 1]); // committed: the other tabs find them in the store
+    }
+    return tailMoved ? ["tailMoved"] : outcomes;
+}
+
 export async function getBlob(
     databaseName: string,
     objectStoreName: string,
