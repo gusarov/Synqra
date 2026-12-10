@@ -269,6 +269,22 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 	}
 
+	/// <summary>Drops events from the de-duplication sets: received, but never stored.</summary>
+	void Forget(IEnumerable<Event> events)
+	{
+		lock (_skipSet)
+		{
+			foreach (var ev in events)
+			{
+				if (_skipSet.Remove(ev.EventId))
+				{
+					_skipList.Remove(ev.EventId);
+				}
+				_heldByMaster.Remove(ev.EventId);
+			}
+		}
+	}
+
 	/// <summary>Appends a run the master sent, one stream's stretch at a time: a log's batch is one stream's.</summary>
 	async Task AppendArrivedAsync(Event[] events)
 	{
@@ -565,7 +581,17 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					arrivedFrames = 0;
 					if (events.Length > 0 && !_ended)
 					{
-						await AppendArrivedAsync(events); // the local log stamps its own arrival order over the server's sequence
+						try
+						{
+							await AppendArrivedAsync(events); // the local log stamps its own arrival order over the server's sequence
+						}
+						catch
+						{
+							// Not stored, so not known: the next connection is sent them again and must take them. Left in the skip set they
+							// were stepped over for good (a failed frame's event was lost; the reconnect test caught it once runs held two).
+							Forget(events);
+							throw;
+						}
 						if (EmergencyLog.Default.IsEnabled(LogLevel.Information)) // the message is built per call; off, nothing is
 						{
 							foreach (var ev in events)

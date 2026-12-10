@@ -83,9 +83,12 @@ public class SceneReplicationBrowserTests : BrowserTest
 	/// A browser away for days resumes from its watermark, and what the master wrote meanwhile arrives as one backlog. On prod a
 	/// 50k-event backlog took the owner's tab six minutes at 139 events a second (WI 525): every frame built three new serializers,
 	/// and every event took its own IndexedDB transactions and its own send pass. The rate is taken over the replay alone, from the
-	/// first frame to the master's CaughtUp, so a slow page load does not count: here ~300 a second before, ~1800 after.
+	/// first frame to the master's CaughtUp, so a slow page load does not count. Alone on a desktop: ~420 a second before, ~1800 after;
+	/// CI's agent is slower (~300 beside the other browser tests). The floor only catches the per-event kind of slowness; the runs and
+	/// the serializer reuse are pinned in Synqra.Tests (Should_store_a_backlog_in_runs..., Should_build_no_serializer_per_frame).
 	/// </summary>
 	[Test]
+	[NonParallelizable]
 	public async Task A_warm_browser_takes_a_large_backlog_at_a_rate_worth_waiting_for()
 	{
 		var stream = Guid.NewGuid();
@@ -109,7 +112,7 @@ public class SceneReplicationBrowserTests : BrowserTest
 		Assert.That(await ReadCounterAsync(page, "snapshots"), Is.EqualTo(0), "a warm browser resumes from its watermark");
 		Assert.That(frames, Is.GreaterThan(5_000), "the backlog, and only the backlog");
 		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
-		Assert.That(rate, Is.GreaterThan(600), "events a second while the backlog arrives");
+		Assert.That(rate, Is.GreaterThan(400), "events a second while the backlog arrives");
 	}
 
 	// ---------------------------------------------------------------- both
