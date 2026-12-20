@@ -1863,7 +1863,7 @@ public class SbxSerializer : ISbxSerializer
 			Serialize(buffer, ref pos, (ulong)0);
 			return;
 		}
-		if (data > 0)
+		if (data >= 0) // 0 shifts too, or it would be written as null
 		{
 			data++;
 		}
