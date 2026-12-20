@@ -88,6 +88,35 @@ public static class SynqraReplicationEndpointExtensions
 			? app.Services.GetService<IStreamSnapshotSource>()
 			: app.Services.GetKeyedService<IStreamSnapshotSource>(serviceKey);
 		var committedSources = new[] { log as ICommittedEventSource, projectionSource }.OfType<ICommittedEventSource>().Distinct().ToArray();
+		// An erased stream (docs/model.md §11) is never served or written again; the log's tombstones say which.
+		var tombstones = log as IErasedStreams;
+		var erasure = serviceKey is null
+			? app.Services.GetService<StreamErasure>()
+			: app.Services.GetKeyedService<StreamErasure>(serviceKey);
+		if (erasure is not null)
+		{
+			// Under the gate: no subscription changes meanwhile, and no peer's event of the stream is between being applied and logged.
+			// The notice queues behind the pushes before it, and the stream leaves every subscription: nothing of it is pushed after.
+			var enlistment = erasure.Enlist(new StreamEraser(async (stream, cancellationToken) =>
+			{
+				await broadcastGate.WaitAsync(cancellationToken);
+				try
+				{
+					foreach (var (_, peerScope) in sockets)
+					{
+						if (peerScope.Active.Remove(stream) | peerScope.WritableStream == stream) // | not ||: the stream leaves the set either way
+						{
+							peerScope.Outbox.Push(new StreamErased { StreamId = stream });
+						}
+					}
+				}
+				finally
+				{
+					broadcastGate.Release();
+				}
+			}));
+			app.Lifetime.ApplicationStopping.Register(enlistment.Dispose);
+		}
 		if (committedSources.Length > 0)
 		{
 			var pushLogger = app.Services.GetService<ILoggerFactory>()?.CreateLogger("Synqra.Replication.Endpoint");
@@ -250,6 +279,23 @@ public static class SynqraReplicationEndpointExtensions
 					logger?.LogWarning(pending.Exception, "Synqra replication: an orphaned backlog read for stream {Stream} failed.", connectionStream);
 				}
 				await orphan.DisposeAsync();
+			}
+
+			async Task<bool> IsErasedAsync(Guid stream) => tombstones is not null && await tombstones.IsErasedAsync(stream, ctx.RequestAborted);
+
+			// Takes the erased streams out of a new subscription set: they are answered with StreamErased, never seeded, cut or replayed.
+			async Task<List<Guid>> DropErasedAsync(HashSet<Guid> streams)
+			{
+				var erased = new List<Guid>();
+				foreach (var stream in streams)
+				{
+					if (await IsErasedAsync(stream))
+					{
+						erased.Add(stream);
+					}
+				}
+				streams.ExceptWith(erased);
+				return erased;
 			}
 
 			// The first guard that refuses a peer's event names why; none refusing lets it through.
@@ -508,6 +554,7 @@ public static class SynqraReplicationEndpointExtensions
 			using (await outbox.HoldPushesAsync(ctx.RequestAborted))
 			{
 				var taken = new List<SnapshotTaken>();
+				var erasedAtHello = new List<Guid>();
 				IReadOnlyDictionary<Guid, Guid> backlogWatermarks;
 				var snapshotted = new Dictionary<Guid, Guid>();
 				try // every cut taken is disposed, whatever throws after it: a Mongo cut holds a snapshot session open
@@ -516,6 +563,7 @@ public static class SynqraReplicationEndpointExtensions
 					try
 					{
 						sockets[socket] = socketScope;
+						erasedAtHello = await DropErasedAsync(socketScope.Active);
 						foreach (var stream in socketScope.Active)
 						{
 							await SeedOrUpgradeAsync(storage, stream);
@@ -536,6 +584,12 @@ public static class SynqraReplicationEndpointExtensions
 					}
 
 					await outbox.SendBytesAsync(magicBytes, ctx.RequestAborted);
+					// First: a client holding an erased stream wipes it and ends its run before anything else is read.
+					foreach (var gone in erasedAtHello)
+					{
+						logger?.LogInformation("Synqra replication: a client connected to erased stream {Stream}; it is told to drop its copy.", gone);
+						await outbox.SendAsync(new StreamErased { StreamId = gone }, ctx.RequestAborted);
+					}
 					// Auto-ack the HELLO with the authoritative active set, so the client can immediately
 					// tell whether the server's default matched what it expected (see SubscriptionState).
 					await outbox.SendAsync(new SubscriptionState { Streams = socketScope.Active.ToList() }, ctx.RequestAborted);
@@ -649,6 +703,7 @@ public static class SynqraReplicationEndpointExtensions
 					using (await outbox.HoldPushesAsync(ctx.RequestAborted))
 					{
 						Guid? subWatermark = null;
+						var subErased = false;
 						List<Guid> subscribed;
 						await broadcastGate.WaitAsync(ctx.RequestAborted);
 						try
@@ -658,7 +713,11 @@ public static class SynqraReplicationEndpointExtensions
 								// Authorize against the ceiling: unscoped host admits any stream, scoped host
 								// only its grantable set. A rejected target leaves the active set unchanged —
 								// the ack tells the client it did not take.
-								if ((connectionStream is null || grantable.Contains(target)) && socketScope.Active.Add(target))
+								if ((connectionStream is null || grantable.Contains(target)) && await IsErasedAsync(target))
+								{
+									subErased = true; // never added: an erased stream is not served
+								}
+								else if ((connectionStream is null || grantable.Contains(target)) && socketScope.Active.Add(target))
 								{
 									await SeedOrUpgradeAsync(storage, target);
 									subWatermark = watermarks is null ? default : await watermarks.ReadWatermarkAsync(target, ctx.RequestAborted);
@@ -673,6 +732,10 @@ public static class SynqraReplicationEndpointExtensions
 						finally
 						{
 							broadcastGate.Release();
+						}
+						if (subErased)
+						{
+							await outbox.SendAsync(new StreamErased { StreamId = target }, ctx.RequestAborted);
 						}
 						if (subWatermark is Guid replayCap)
 						{
@@ -709,8 +772,11 @@ public static class SynqraReplicationEndpointExtensions
 					// empty after a restart, so the log is asked too: an event it holds was applied by the process that stored it,
 					// and applying it again is refused by the projection (prod 2026-10-22: a facet re-added to a filled slot, on
 					// every connect, since a refusal gets no ack). Either way it is acknowledged again, never re-applied.
-					var known = knownEvents.Contains(ev.EventId);
-					if (!known && connectionStream is Guid heldStream && storage is IEventLookup lookup)
+					// An erased stream takes nothing: a late uplink or a stale client is refused, never applied, so it cannot recreate the
+					// stream. Asked first, before the in-memory dedup still holding the stream's ids acknowledges an event as stored.
+					var erasedStream = connectionStream is Guid servedStream && await IsErasedAsync(servedStream);
+					var known = !erasedStream && knownEvents.Contains(ev.EventId);
+					if (!known && !erasedStream && connectionStream is Guid heldStream && storage is IEventLookup lookup)
 					{
 						known = await lookup.ContainsAsync(heldStream, ev.EventId, ctx.RequestAborted);
 						if (known)
@@ -719,7 +785,12 @@ public static class SynqraReplicationEndpointExtensions
 							logger?.LogInformation("Synqra replication: event {EventId} of stream {Stream} is in the log already; acknowledged, not applied again.", ev.EventId, heldStream);
 						}
 					}
-					if (known)
+					if (erasedStream)
+					{
+						logger?.LogInformation("Synqra replication: event {EventId} refused, stream {Stream} was erased.", ev.EventId, connectionStream);
+						reply = new EventRejected { EventId = ev.EventId, Reason = $"stream {connectionStream} was erased" };
+					}
+					else if (known)
 					{
 						reply = new EventAccepted { EventId = ev.EventId };
 					}
@@ -850,6 +921,12 @@ public static class SynqraReplicationEndpointExtensions
 
 		/// <summary>Every send to this socket goes through here: pushes are queued, never sent by the broadcaster.</summary>
 		public ReplicationOutbox Outbox { get; }
+	}
+
+	/// <summary>The endpoint's part in an erase, enlisted with <see cref="StreamErasure"/>: its subscribers are told and the stream leaves them.</summary>
+	sealed class StreamEraser(Func<Guid, CancellationToken, Task> erase) : IStreamEraser
+	{
+		public Task EraseStreamAsync(Guid streamId, CancellationToken cancellationToken = default) => erase(streamId, cancellationToken);
 	}
 
 	/// <summary>

@@ -60,7 +60,7 @@ public sealed class InMemoryProjectionFactory : InMemoryProjectionFactory<InMemo
 /// mirrors Todo's <c>EventsStreamFactory.Get</c> GetOrAdd caching. Each returned projection is brought
 /// up to head via <see cref="IProjectionKeeper.MaintainAsync"/> before hand-out.
 /// </summary>
-public sealed class InMemoryProjectionProvider : IProjectionProvider
+public sealed class InMemoryProjectionProvider : IProjectionProvider, IStreamEraser
 {
 	private readonly IProjectionFactory _factory;
 	private readonly IProjectionKeeper _keeper;
@@ -106,6 +106,26 @@ public sealed class InMemoryProjectionProvider : IProjectionProvider
 		{
 			entry.Gate.Release();
 			EmergencyLog.Default.Stage($"provider {streamId}: gate released");
+		}
+	}
+
+	/// <summary>
+	/// Drops the stream's cached projection, once a catch-up in flight has finished: the next <see cref="GetAsync"/> builds it
+	/// afresh from the log. A stream never projected here has nothing to drop.
+	/// </summary>
+	public async Task EraseStreamAsync(Guid streamId, CancellationToken cancellationToken = default)
+	{
+		if (_byStream.TryGetValue(streamId, out var entry))
+		{
+			await entry.Gate.WaitAsync(cancellationToken);
+			try
+			{
+				_byStream.TryRemove(new KeyValuePair<Guid, Entry>(streamId, entry));
+			}
+			finally
+			{
+				entry.Gate.Release();
+			}
 		}
 	}
 }

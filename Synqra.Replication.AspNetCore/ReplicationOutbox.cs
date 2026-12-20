@@ -25,7 +25,7 @@ internal sealed class ReplicationOutbox
 	readonly ILogger? _logger;
 	readonly SemaphoreSlim _sending = new(1, 1);
 	readonly SemaphoreSlim _pushesFlow = new(1, 1);
-	readonly Channel<EventEnvelope> _pushes;
+	readonly Channel<TransportOperation> _pushes;
 	readonly byte[] _buffer = new byte[EventReplicationService.DefaultFrameSize];
 	volatile bool _closed;
 
@@ -35,7 +35,7 @@ internal sealed class ReplicationOutbox
 		_serializer = serializer;
 		_logger = logger;
 		Capacity = capacity;
-		_pushes = Channel.CreateBounded<EventEnvelope>(new BoundedChannelOptions(capacity)
+		_pushes = Channel.CreateBounded<TransportOperation>(new BoundedChannelOptions(capacity)
 		{
 			SingleReader = true,
 			FullMode = BoundedChannelFullMode.Wait, // TryWrite then refuses: the client is cut off, never waited for
@@ -46,9 +46,12 @@ internal sealed class ReplicationOutbox
 	public int Capacity { get; }
 
 	/// <summary>Queues a push for this socket; never waits. A client too far behind is cut off and resumes on its next connect.</summary>
-	public void Push(Event ev, Guid watermark)
+	public void Push(Event ev, Guid watermark) => Push(new EventEnvelope { Event = ev, Watermark = watermark });
+
+	/// <summary>Queues a notice (a stream erased) behind the pushes queued before it; never waits.</summary>
+	public void Push(TransportOperation operation)
 	{
-		if (!_pushes.Writer.TryWrite(new EventEnvelope { Event = ev, Watermark = watermark }) && _socket.State == WebSocketState.Open)
+		if (!_pushes.Writer.TryWrite(operation) && _socket.State == WebSocketState.Open)
 		{
 			_logger?.LogWarning("Synqra replication: a client fell {Capacity} pushes behind; it is cut off and resumes from its watermark when it reconnects.", Capacity);
 			_socket.Abort();
@@ -105,12 +108,12 @@ internal sealed class ReplicationOutbox
 	{
 		try
 		{
-			await foreach (var envelope in _pushes.Reader.ReadAllAsync(cancellationToken))
+			await foreach (var operation in _pushes.Reader.ReadAllAsync(cancellationToken))
 			{
 				await _pushesFlow.WaitAsync(cancellationToken);
 				try
 				{
-					await SendAsync(envelope, cancellationToken);
+					await SendAsync(operation, cancellationToken);
 				}
 				finally
 				{

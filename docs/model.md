@@ -729,6 +729,37 @@ second primary Home view, written after an 8 s replay wait). So no replication p
 
 ---
 
+## 11. Erasing a stream
+
+The log is append-only, and a stream is still erasable whole: an account deleted for good takes its stream with it. Nothing short of
+the whole stream is erased; an object is deleted with events, as always.
+
+- **The entry point.** The master registers `AddStreamErasure(serviceKey)` and calls `StreamErasure.EraseStreamAsync(stream)`. Each
+  party that holds streams implements `IStreamEraser`; the erase runs them in this order:
+  1. **The tombstone**, in the log's storage (`IErasedStreams`): Mongo keeps `{ _id: stream, at }` in `<log collection>.erased`, a
+     blob log a metadata record `.erased/{stream}`, the in-memory log a set. It holds the id and the time, nothing of the stream.
+     From here on the log refuses every append to the stream (`StreamErasedException`).
+  2. **The replication endpoint** (enlisted at run time), under its broadcast gate: the stream leaves every subscription and each
+     subscriber is sent `StreamErased`, queued behind the pushes before it.
+  3. **The projection** (Mongo: every `_sid` document, and the stream's tracked and pinned instances), under the stream's write gate:
+     a write in flight commits first and is erased with the rest; a later one fails at its log append and its transaction aborts.
+  4. **The projection provider** drops the stream's cached projection; then the host's other `IStreamEraser`s.
+  5. **The log's events**, last: an event a write in flight appended before the tombstone goes with them.
+- **Idempotent.** Every step deletes what is there and keeps what is gone gone: erasing twice, or a stream never written, succeeds;
+  a run that failed part way is finished by running it again. A party that holds streams and cannot erase one (JSON lines, which
+  drop the stream on write; the File and SQLite projections; a browser's shared IndexedDB log, which is wiped whole) fails the
+  erase with `NotSupportedException`: a store is never skipped.
+- **A stale client cannot recreate the stream.** A connection to an erased stream hears `StreamErased` first, before its
+  subscription state; a `SubscribeRequest` for one is answered the same way and never added. Every event offered for it is refused
+  (`EventRejected`, "stream … was erased") before it is applied, ahead of the dedup that would acknowledge an id the log once held.
+  The master never seeds an erased stream: it is out of the subscription set before seeding runs. A client that hears
+  `StreamErased` wipes its local log and cursors as a Force Resync does, ends its run for good and sets
+  `IEventReplicationService.IsStreamErased` (raising `StatusChanged`); the host leaves the stream. A client of an older build
+  cannot read the frame, halts and reloads onto the master's build (§9, `ReloadRequired`), which then wipes.
+- **What a caller sees afterwards.** A read of the stream on the master finds nothing (the store is multitenant: an absent stream
+  reads empty); a write throws `StreamErasedException`; `StreamErasure.IsErasedAsync` says so. The tombstone is read once per
+  stream and process and kept: one master process serves a stream (§9).
+
 ## Historical / superseded ideas
 
 Kept so older decisions stay documented and are not re-litigated. **None of the following is

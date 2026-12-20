@@ -62,6 +62,11 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	// Set when the run halts (docs/replication-version.md): nothing more is applied or sent, and no connection is opened again.
 	volatile bool _halted;
 
+	volatile bool _streamErased;
+
+	/// <inheritdoc />
+	public bool IsStreamErased => _streamErased;
+
 	/// <inheritdoc />
 	public event Action? StatusChanged;
 
@@ -494,6 +499,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							break;
 						case CaughtUp caughtUp:
 							ReceiveCaughtUp(caughtUp);
+							break;
+						case StreamErased erased:
+							await ReceiveStreamErasedAsync(erased);
 							break;
 						case SnapshotDeclined declined:
 							// Whatever part of a snapshot came is dropped: the backlog that follows is the whole stream.
@@ -1499,6 +1507,26 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		if (_stateStore is not null)
 		{
 			await _stateStore.SaveAsync(StreamKey, _eventReplicationState, CancellationToken.None); // the cursors of an empty log
+		}
+	}
+
+	/// <summary>
+	/// The master erased a stream (docs/model.md §11). This client's own one is wiped as a Force Resync wipes it, and the run ends for
+	/// good: nothing of it is offered again, and no connection is opened again. Another stream only leaves the subscriptions.
+	/// </summary>
+	async Task ReceiveStreamErasedAsync(StreamErased erased)
+	{
+		if (StreamKey == default || erased.StreamId == StreamKey) // a client's log holds the one stream it serves
+		{
+			EmergencyLog.Default.LogWarning($"EventReplicationService: the master erased stream {erased.StreamId}; the local copy is wiped and replication ends.");
+			_halted = true;
+			_streamErased = true;
+			await ClearLocalStorageAsync();
+			StatusChanged?.Invoke();
+		}
+		else
+		{
+			EmergencyLog.Default.LogWarning($"EventReplicationService: the master erased subscribed stream {erased.StreamId}; it is no longer delivered.");
 		}
 	}
 

@@ -65,7 +65,14 @@ public interface IEventReplicationService
 	/// </summary>
 	bool ReloadRequired => false;
 
-	/// <summary>Raised when <see cref="IsOnline"/>, <see cref="IsCaughtUp"/>, <see cref="NextAttemptAt"/> or <see cref="ReloadRequired"/> changes, on the replication's own thread.</summary>
+	/// <summary>
+	/// Whether the master erased this client's stream (docs/model.md §11): the local log and cursors are wiped and the run has
+	/// ended, so nothing of the stream is offered to the master again. Set once, never cleared; its change raises
+	/// <see cref="StatusChanged"/>. The host leaves the stream (Quotaly: the account is gone): Synqra core reloads nothing.
+	/// </summary>
+	bool IsStreamErased => false;
+
+	/// <summary>Raised when <see cref="IsOnline"/>, <see cref="IsCaughtUp"/>, <see cref="NextAttemptAt"/>, <see cref="ReloadRequired"/> or <see cref="IsStreamErased"/> changes, on the replication's own thread.</summary>
 	event Action? StatusChanged
 	{
 		add

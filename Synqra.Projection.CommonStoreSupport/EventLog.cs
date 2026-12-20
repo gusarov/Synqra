@@ -11,7 +11,7 @@ namespace Synqra;
 /// <see cref="ServerEventLog"/> keeps a client's proposal (commit order), <see cref="ClientEventLog"/> takes the next
 /// local stamp (arrival order). A stamp from another log is never kept: one log, one clock.
 /// </summary>
-public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage
+public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage, IStreamEraser, IErasedStreams
 {
 	readonly IAppendStorage<Event, (Guid Stream, Guid Sequence)> _inner;
 	readonly EventSequencer _sequencer;
@@ -99,6 +99,7 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 	public async Task AppendAsync(Event item, CancellationToken cancellationToken = default)
 	{
 		RequireStream(item);
+		await RequireNotErasedAsync(item.StreamId, cancellationToken);
 		await SeedAsync(item.StreamId, cancellationToken);
 		Event[] batch = [item];
 		await AppendStampedAsync(item.StreamId, batch, [Stamp(item, _sequencer)], () => _inner.AppendAsync(item, cancellationToken));
@@ -122,6 +123,7 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 					throw new InvalidOperationException("EventLog: a batch must belong to one stream.");
 				}
 			}
+			await RequireNotErasedAsync(streamId, cancellationToken);
 			await SeedAsync(streamId, cancellationToken);
 			var stamps = new Guid[batch.Count];
 			for (var i = 0; i < batch.Count; i++)
@@ -153,6 +155,42 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		if (item.StreamId == default)
 		{
 			throw new InvalidOperationException($"Event {item.EventId} has no StreamId: an event log files every event under its stream.");
+		}
+	}
+
+	/// <summary>An erased stream is never written again: a late uplink or a stale writer is refused, not let to recreate it.</summary>
+	async Task RequireNotErasedAsync(Guid streamId, CancellationToken cancellationToken)
+	{
+		if (_inner is IErasedStreams erased && await erased.IsErasedAsync(streamId, cancellationToken))
+		{
+			throw new StreamErasedException(streamId);
+		}
+	}
+
+	/// <summary>Whether the stream was erased, by the storage's tombstones; a storage that keeps none has erased nothing.</summary>
+	public Task<bool> IsErasedAsync(Guid streamId, CancellationToken cancellationToken = default)
+		=> _inner is IErasedStreams erased ? erased.IsErasedAsync(streamId, cancellationToken) : Task.FromResult(false);
+
+	/// <summary>Tombstones the stream in the storage; one that keeps no tombstones cannot refuse a late writer, and says so.</summary>
+	public Task MarkErasedAsync(Guid streamId, CancellationToken cancellationToken = default)
+		=> _inner is IErasedStreams erased
+			? erased.MarkErasedAsync(streamId, cancellationToken)
+			: throw new NotSupportedException($"{_inner.GetType().Name} keeps no tombstones: an erased stream could be written again.");
+
+	/// <summary>
+	/// Erases the stream's events from the storage and forgets its clock. Tombstone it first (<see cref="MarkErasedAsync"/>): an append
+	/// racing the erase is then refused or erased with the rest. A storage that cannot erase one stream says so.
+	/// </summary>
+	public async Task EraseStreamAsync(Guid streamId, CancellationToken cancellationToken = default)
+	{
+		if (_inner is IStreamEraser eraser)
+		{
+			await eraser.EraseStreamAsync(streamId, cancellationToken);
+			_sequencer.Forget(streamId);
+		}
+		else
+		{
+			throw new NotSupportedException($"{_inner.GetType().Name} cannot erase one stream.");
 		}
 	}
 

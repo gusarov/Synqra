@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -13,15 +14,19 @@ namespace Synqra.AppendStorage.MongoDb;
 /// again is a no-op. The <see cref="ServerEventLog"/> over it stamps the sequence; registered by
 /// <see cref="MongoEventStorageExtensions.AddMongoEventStorage"/>.
 /// </summary>
-public sealed class MongoEventStorage : IAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventStreamReader, IEventTargetReader, IEventLookup
+public sealed class MongoEventStorage : IAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventStreamReader, IEventTargetReader, IEventLookup, IStreamEraser, IErasedStreams
 {
 	const string IdField = "_id";
 	const string StreamField = MongoEventClassMaps.StreamIdField;
 	const string TargetField = EventLogIndexes.TargetIdField;
+	/// <summary>The tombstones of erased streams, beside the log: <c>{ _id: stream, at }</c>, the id and nothing of the stream.</summary>
+	const string ErasedStreamsSuffix = ".erased";
 
 	readonly IMongoCollection<Event> _collection;
 	readonly ILogger _logger;
 	readonly Lazy<Task> _indexes;
+	// One master serves a stream (docs/model.md §9): what this process read or wrote of a tombstone holds until it erases the stream itself.
+	readonly ConcurrentDictionary<Guid, bool> _erased = new();
 
 	public MongoEventStorage([FromKeyedServices] IMongoCollection<Event> collection, ILogger<MongoEventStorage>? logger = null)
 	{
@@ -155,6 +160,41 @@ public sealed class MongoEventStorage : IAppendStorage<Event, (Guid Stream, Guid
 		var filter = Builders<Event>.Filter.And(Builders<Event>.Filter.Eq(StreamField, streamId), Builders<Event>.Filter.Eq(nameof(Event.EventId), eventId));
 		return await _collection.CountDocumentsAsync(filter, new CountOptions { Limit = 1 }, cancellationToken) > 0;
 	}
+
+	IMongoCollection<BsonDocument> Tombstones => _collection.Database.GetCollection<BsonDocument>(_collection.CollectionNamespace.CollectionName + ErasedStreamsSuffix);
+
+	/// <summary>One lookup by <c>_id</c> per stream and process; the answer is kept.</summary>
+	public async Task<bool> IsErasedAsync(Guid streamId, CancellationToken cancellationToken = default)
+	{
+		if (!_erased.TryGetValue(streamId, out var erased))
+		{
+			var stored = await Tombstones.CountDocumentsAsync(BuildTombstoneFilter(streamId), new CountOptions { Limit = 1 }, cancellationToken) > 0;
+			erased = _erased.AddOrUpdate(streamId, stored, (_, marked) => marked || stored); // a mark made meanwhile wins
+		}
+		return erased;
+	}
+
+	/// <summary>Upserts the tombstone: marking a stream twice keeps its first time.</summary>
+	public async Task MarkErasedAsync(Guid streamId, CancellationToken cancellationToken = default)
+	{
+		_erased[streamId] = true; // refused in this process from now on, before the write lands
+		await Tombstones.UpdateOneAsync(
+			  BuildTombstoneFilter(streamId)
+			, Builders<BsonDocument>.Update.SetOnInsert("at", DateTime.UtcNow)
+			, new UpdateOptions { IsUpsert = true, }
+			, cancellationToken
+			);
+	}
+
+	/// <summary>Deletes every event of the stream, on the <c>(_sid, _id)</c> index; an absent stream deletes nothing.</summary>
+	public async Task EraseStreamAsync(Guid streamId, CancellationToken cancellationToken = default)
+	{
+		var deleted = await _collection.DeleteManyAsync(Builders<Event>.Filter.Eq(StreamField, streamId), cancellationToken);
+		_logger.LogInformation("Stream {Stream} erased from the event log: {Count} events deleted.", streamId, deleted.DeletedCount);
+	}
+
+	FilterDefinition<BsonDocument> BuildTombstoneFilter(Guid streamId)
+		=> Builders<BsonDocument>.Filter.Eq(IdField, new BsonBinaryData(streamId, GuidRepresentation.Standard));
 
 	public Task FlushAsync(CancellationToken cancellationToken = default) => Task.CompletedTask; // Mongo writes are durable on ack
 
