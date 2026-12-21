@@ -71,6 +71,10 @@ builder.Services.AddScoped<OpfsPocJsInterop>();
 builder.Services.AddLazyServiceResolution();
 builder.Services.AddSingleton<INetworkSerializationService, SbxNetworkSerializationService>();
 builder.Services.AddSingleton<EventReplicationState>();
+if (seedingStream.KeepsState)
+{
+	builder.Services.AddSingleton<IEventReplicationStateStore, LocalStorageReplicationStateStore>();
+}
 builder.Services.AddSingleton<EventReplicationConfig>(sp => sp.GetRequiredService<SeedingStream>().CreateReplicationConfig());
 builder.Services.AddSingleton<EventReplicationService>();
 builder.Services.AddSingleton<IEventReplicationService>(sp => sp.GetRequiredService<EventReplicationService>());

@@ -150,6 +150,16 @@ public static class ContosoReplicationExtensions
 			});
 			return Results.Ok();
 		});
+		// History without new state: a browser away meanwhile resumes behind a long tail of updates (the warm-load benchmark).
+		app.MapPost("/api/streams/{stream:guid}/scene/churn", async (Guid stream, ContosoChurnRequest request, IContosoMasterStore stores, ContosoScene scene) =>
+		{
+			await stores.RunAsync(stream, async store =>
+			{
+				await scene.ChurnAsync(store, request.Edits, request.BatchSize);
+				return 0;
+			});
+			return Results.Ok();
+		});
 		return app;
 	}
 }
@@ -163,3 +173,5 @@ public sealed record ContosoItemRequest(string ItemName);
 public sealed record ContosoSceneRequest(string Prefix, int Nodes);
 
 public sealed record ContosoRenameRequest(string Name);
+
+public sealed record ContosoChurnRequest(int Edits, int BatchSize);

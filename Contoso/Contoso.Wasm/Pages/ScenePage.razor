@@ -34,6 +34,12 @@ else
         <dt>Nodes</dt>
         <dd data-testid="node-count">@NodeCount</dd>
     </dl>
+    <dl>
+        <dt>Page started at (ms since navigation)</dt>
+        <dd data-testid="started-ms">@_startedMs.ToString("F0", System.Globalization.CultureInfo.InvariantCulture)</dd>
+        <dt>Store ready at (ms since navigation)</dt>
+        <dd data-testid="ready-ms">@_readyMs.ToString("F0", System.Globalization.CultureInfo.InvariantCulture)</dd>
+    </dl>
     <div data-testid="ready">ready</div>
 
     <p>
@@ -48,7 +54,10 @@ else
     </p>
     <p data-testid="error">@_error</p>
 
-    <pre data-testid="scene">@Scene.Describe(_projection)</pre>
+    @if (!Quiet)
+    {
+        <pre data-testid="scene">@Scene.Describe(_projection)</pre>
+    }
 }
 
 <button @onclick="CreateStream" data-testid="btnCreateStream">Create a new stream in this browser</button>
@@ -68,6 +77,13 @@ else
 
     [Inject]
     private NavigationManager Navigation { get; set; } = default!;
+    [Inject]
+    private IJSRuntime JS { get; set; } = default!;
+    // A large scene's text is left out: a benchmark times the store, not the page describing it.
+    [SupplyParameterFromQuery(Name = "quiet")]
+    private bool Quiet { get; set; }
+    private double _startedMs;
+    private double _readyMs;
 
     private ContosoInMemoryProjection? _projection;
     private Timer? _statusRefresh;
@@ -83,7 +99,9 @@ else
     {
         if (SeedingStream.IsSelected)
         {
+            _startedMs = await JS.InvokeAsync<double>("performance.now");
             _projection = (ContosoInMemoryProjection)await ProjectionProvider.GetAsync(SeedingStream.StreamId);
+            _readyMs = await JS.InvokeAsync<double>("performance.now");
             _projection.CommandProcessed += OnCommandProcessed;
             Replication.EventsReceived += OnEventsReceived;
             Replication.StatusChanged += OnStatusChanged;
