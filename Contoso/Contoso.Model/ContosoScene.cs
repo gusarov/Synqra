@@ -104,6 +104,29 @@ public sealed class ContosoScene
 		await store.SubmitCommandAsync(ComposeChange<ContosoSceneNode>(store, id, id, nameof(ContosoSceneNode.Name), name));
 	}
 
+	/// <summary>
+	/// Changes <paramref name="edits"/> node sizes, round-robin over the scene, in batches of <paramref name="batchSize"/>: the history a
+	/// stream gathers when its things are updated far more often than added (Quotaly's pipelines update PR cards ~11k times a day).
+	/// </summary>
+	public async Task ChurnAsync(IObjectStore store, int edits, int batchSize)
+	{
+		var ids = ReadNodes(store).Select(x => x.Id).ToList();
+		if (ids.Count == 0)
+		{
+			throw new InvalidOperationException("The scene has no node to change.");
+		}
+		for (var done = 0; done < edits; )
+		{
+			var batch = new BatchCommand();
+			for (var i = 0; i < batchSize && done < edits; i++, done++)
+			{
+				var id = ids[done % ids.Count];
+				batch.Commands.Add(ComposeChange<ContosoSceneNode>(store, id, id, nameof(ContosoSceneNode.Size), (long)done));
+			}
+			await store.SubmitCommandAsync(batch);
+		}
+	}
+
 	/// <summary>Adds an edge from the first node to the last, in id order, with this weight.</summary>
 	public async Task LinkFirstToLastAsync(IObjectStore store, double weight)
 	{
