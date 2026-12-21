@@ -14,10 +14,12 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
 
 ## Replication / stream snapshots (plans/snapshot.md)
 
-- [ ] **Client log compaction.** A client's log starts with the snapshot it loaded (`StreamSnapshotEvent`) and then grows
-  with every event after it. Rewrite the snapshot from the in-memory state (`SnapshotChunkWriter`, the same record format)
-  once the log past it grows beyond a threshold, append it, and only then truncate the log below it; the client's IndexedDB
-  log then stays proportional to state, not history (plans/snapshot.md §6).
+- [x] **Client log compaction.** Done: past `EventReplicationConfig.CompactAfter` records a caught-up client asks the master for a
+  snapshot of now (`SnapshotRequest`), keeps it at its log's tail and drops the records before it (`ITruncatableAppendStorage`;
+  IndexedDB and in-memory logs; JSON-lines is never compacted). Open: a projection that differs from that snapshot applies only
+  the records it lacks in the running session (a stale value or an entity the master deleted waits for the next load, which folds
+  the compacted log); the tags of dropped records go with them, so the de-duplication of an event older than the snapshot rests on
+  the snapshot's watermark.
 - [ ] **Server log retention.** Nothing truncates the master's Mongo log. Snapshots make a cold client independent of
   history, so a retention policy (keep N days, or everything after the oldest watermark a client still resumes from) is now
   possible; decide it with the undo/audit needs of the command log.
