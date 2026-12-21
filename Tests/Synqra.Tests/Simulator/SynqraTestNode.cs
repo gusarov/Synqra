@@ -673,6 +673,18 @@ internal class SynqraTestNode
 #if !NETFRAMEWORK
 	async Task StartHostAsync(Microsoft.AspNetCore.Builder.WebApplication app, bool masterHost, bool mongoMaster)
 	{
+		var provider = app.Services.GetRequiredService<IProjectionProvider>();
+		if (!masterHost)
+		{
+			// Transport-only replication service: when it appends incoming server events to local
+			// durable storage it raises EventsReceived; fold them into this node's projection via the
+			// keeper (cheap no-op if nothing new for this stream). Tests poll for the result, so a
+			// fire-and-forget catch-up is fine; the provider serializes concurrent catch-ups. Subscribed
+			// before the host starts: a warm client's backlog can arrive before the first fold below ends
+			// (AOT, CI build 17145), and a run stored then was folded by nobody.
+			var ers = app.Services.GetRequiredService<IEventReplicationService>();
+			ers.EventsReceived += () => _ = provider.GetAsync(StreamId);
+		}
 		await app.StartAsync();
 		if (masterHost)
 		{
@@ -684,7 +696,6 @@ internal class SynqraTestNode
 		// Own the projection for this node's stream. The provider caches per stream and brings it to
 		// head via the keeper, so this single instance is what StoreContext, the master apply loop,
 		// and the client catch-up below all share — no DI-registered projection singleton.
-		var provider = app.Services.GetRequiredService<IProjectionProvider>();
 		if (mongoMaster)
 		{
 			_masterStore = app.Services.GetRequiredService<IObjectStore>(); // the Mongo store the endpoint applies peers' events to
@@ -692,16 +703,6 @@ internal class SynqraTestNode
 		else
 		{
 			_projection = await provider.GetAsync(StreamId);
-		}
-
-		if (!masterHost)
-		{
-			// Transport-only replication service: when it appends incoming server events to local
-			// durable storage it raises EventsReceived; fold them into this node's projection via the
-			// keeper (cheap no-op if nothing new for this stream). Tests poll for the result, so a
-			// fire-and-forget catch-up is fine; the provider serializes concurrent catch-ups.
-			var ers = app.Services.GetRequiredService<IEventReplicationService>();
-			ers.EventsReceived += () => _ = provider.GetAsync(StreamId);
 		}
 	}
 #endif
