@@ -134,7 +134,9 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 			await RunOnMasterAsync(master, store => RenameAsync(store, ids[i % 10], $"renamed {i}"));
 		}
 		await ExpectSameSceneAsync(client, master, "the client takes the master's renames");
-		await WaitUntilAsync(() => Task.FromResult(log.First is StreamSnapshotEvent compacted && compacted.EventId != cold && log.Count <= 31), () => $"the client's log is compacted behind a snapshot of now: {DescribeLog(log, cold)}, {Replication(client).SnapshotsCompacted} compactions, caught up {Replication(client).IsCaughtUp}, {Replication(client).FramesSent} frames sent, {Replication(client).FramesReceived} received");
+		// the records before the new snapshot are gone, the cold one with them; the tail after it may already exceed CompactAfter (a rename is
+		// two frames, and what arrives while the cut is offered counts towards the next round)
+		await WaitUntilAsync(() => Task.FromResult(log.First is StreamSnapshotEvent compacted && compacted.EventId != cold && Replication(client).SnapshotsCompacted >= 1), () => $"the client's log is compacted behind a snapshot of now: {DescribeLog(log, cold)}, {Replication(client).SnapshotsCompacted} compactions, caught up {Replication(client).IsCaughtUp}, {Replication(client).FramesSent} frames sent, {Replication(client).FramesReceived} received");
 		await Task.Delay(500); // the state follows the last frame
 		await client.Host.StopAsync();
 
