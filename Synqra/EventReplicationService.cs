@@ -1142,13 +1142,14 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>
 	/// Log compaction, on the send loop (it alone knows how far the log has been offered): a caught-up client with nothing of its own in
 	/// flight whose log holds <see cref="EventReplicationConfig.CompactAfter"/> records past its snapshot asks for the stream's state as
-	/// of now; the snapshot that answers is kept at the log's tail, and once the loop has passed everything before it, those records go.
+	/// of now; the snapshot that answers is kept at the log's tail, and once the loop has passed everything before it, those records are
+	/// offered to the projection keeper, which drops them once its projection has folded past the snapshot.
 	/// </summary>
 	async Task CompactAsync(System.Net.WebSockets.WebSocket wsConnection)
 	{
 		if (_compactionSnapshot is { } stored)
 		{
-			await DropBeforeAsync(stored);
+			OfferCut(stored);
 		}
 		else
 		{
@@ -1167,7 +1168,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				&& _isCaughtUp
 				&& !_ended
 				&& StreamKey != default
-				&& _storage is ITruncatableAppendStorage<(Guid Stream, Guid Sequence)> { CanTruncate: true, }
+				&& _storage is IEventLogCompaction { CanCompact: true, }
 				)
 			{
 				_compactionRequest = Guid.CreateVersion7();
@@ -1179,11 +1180,12 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	}
 
 	/// <summary>
-	/// Drops the records before the compaction's snapshot once the send loop has passed them all with nothing of its own unanswered: every
-	/// own event before it reached the master before the cut, so the snapshot holds it. An own event sent after the request may have
-	/// landed after the cut: then the snapshot stays beside the log, and the next round compacts.
+	/// Offers the records before the compaction's snapshot for dropping once the send loop has passed them all with nothing of its own
+	/// unanswered: every own event before it reached the master before the cut, so the snapshot holds it. The projection keeper drops
+	/// them once its projection has folded past the snapshot. An own event sent after the request may have landed after the cut: then
+	/// the snapshot stays beside the log, and the next round compacts.
 	/// </summary>
-	async Task DropBeforeAsync(StreamSnapshotEvent stored)
+	void OfferCut(StreamSnapshotEvent stored)
 	{
 		var passed = _eventReplicationState.LastSequenceFromMe.CompareBigEndian(stored.SequenceId) >= 0;
 		if (FramesSent != _compactionSentFrames)
@@ -1192,12 +1194,13 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			ResetCompactionCount();
 			EmergencyLog.Default.Stage($"replication: snapshot {stored.EventId} kept beside the log: own events went out while it was cut");
 		}
-		else if (passed && !_ended && _storage is ITruncatableAppendStorage<(Guid Stream, Guid Sequence)> truncatable)
+		else if (passed && !_ended && _storage is IEventLogCompaction compaction)
 		{
 			_compactionSnapshot = null;
-			await truncatable.DeleteBeforeAsync((stored.StreamId, stored.SequenceId), _cts.Token);
+			compaction.OfferCut(stored.StreamId, stored.SequenceId);
 			ResetCompactionCount();
-			EmergencyLog.Default.Stage($"replication: log compacted: the records before snapshot {stored.EventId} ({stored.Header.EntityCount} records at {stored.Header.Watermark}) are dropped");
+			EmergencyLog.Default.Stage($"replication: the records before snapshot {stored.EventId} ({stored.Header.EntityCount} records at {stored.Header.Watermark}) are offered for compaction");
+			EventsReceived?.Invoke(); // the owner folds the snapshot in, and the keeper then drops what is before it
 		}
 	}
 

@@ -68,7 +68,7 @@ public class EventReplicationConfig
 	/// Log compaction (plans/snapshot.md §6): once the local log holds this many records past its snapshot, a caught-up client with
 	/// nothing of its own awaiting the master asks for the stream's state as of now, stores it as its log's new snapshot and drops
 	/// the records before it, so a warm load folds a snapshot and a short tail whatever the history. 0 never compacts; a log that
-	/// cannot drop records (<see cref="AppendStorage.ITruncatableAppendStorage{TKey}"/>) is never compacted either.
+	/// cannot drop records (<see cref="IEventLogCompaction"/>) is never compacted either; the records go once the projection keeper has folded past the snapshot.
 	/// </summary>
 	public virtual int CompactAfter { get; set; } = 5_000;
 
