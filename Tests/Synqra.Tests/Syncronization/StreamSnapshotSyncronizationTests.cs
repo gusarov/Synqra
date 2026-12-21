@@ -134,7 +134,7 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 			await RunOnMasterAsync(master, store => RenameAsync(store, ids[i % 10], $"renamed {i}"));
 		}
 		await ExpectSameSceneAsync(client, master, "the client takes the master's renames");
-		await WaitUntilAsync(() => Task.FromResult(log.First is StreamSnapshotEvent compacted && compacted.EventId != cold && log.Count <= 31), "the client's log is compacted behind a snapshot of now");
+		await WaitUntilAsync(() => Task.FromResult(log.First is StreamSnapshotEvent compacted && compacted.EventId != cold && log.Count <= 31), () => $"the client's log is compacted behind a snapshot of now: {DescribeLog(log, cold)}, {Replication(client).SnapshotsCompacted} compactions, caught up {Replication(client).IsCaughtUp}, {Replication(client).FramesSent} frames sent, {Replication(client).FramesReceived} received");
 		await Task.Delay(500); // the state follows the last frame
 		await client.Host.StopAsync();
 
@@ -633,6 +633,19 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 		}
 		await Assert.That(await condition()).IsTrue().Because($"timed out waiting until {what}");
 	}
+
+	// The same, with a description of the state taken only when it times out.
+	async Task WaitUntilAsync(Func<Task<bool>> condition, Func<string> what)
+	{
+		var sw = Stopwatch.StartNew();
+		while (!await condition() && (sw.ElapsedMilliseconds < PropagationTimeoutMs || Debugger.IsAttached))
+		{
+			await Task.Delay(100);
+		}
+		await Assert.That(await condition()).IsTrue().Because($"timed out waiting until {what()}");
+	}
+
+	string DescribeLog(TruncatableLog log, Guid cold) => $"{log.Count} log records, the first {log.First?.GetType().Name} {(log.First?.EventId == cold ? "(the cold snapshot)" : log.First?.EventId.ToString())}";
 
 	async Task WaitForOnlineAsync(SynqraTestNode node)
 	{
