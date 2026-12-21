@@ -11,11 +11,12 @@ namespace Synqra.AppendStorage.BlobStorage;
 /// <see cref="Event.EventId"/>, checked and written in one transaction. Tabs sharing the store then agree on one arrival
 /// order and keep one copy of each event without talking to each other. Over any other blob store it appends as the base.
 /// </summary>
-public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage
+public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, ITruncatableAppendStorage<(Guid Stream, Guid Sequence)>
 {
 	readonly ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>? _tailAppend;
 	readonly IUniqueTagIndex? _tags;
 	readonly IPeerAppendBlobStorage? _peers;
+	readonly IRangeDeletableBlobStorage<(Guid Stream, Guid Sequence)>? _ranges;
 	readonly GuidExtensions.Generator _stamps = GuidExtensions.CreateGenerator();
 
 	public BlobEventStorage(IBlobStorage<(Guid Stream, Guid Sequence)> blobStorage, ISbxSerializerFactory serializerFactory, JsonSerializerOptions? jsonMirrorOptions = null)
@@ -24,6 +25,21 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 		_tailAppend = blobStorage as ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>;
 		_tags = _tailAppend as IUniqueTagIndex;
 		_peers = blobStorage as IPeerAppendBlobStorage;
+		_ranges = blobStorage as IRangeDeletableBlobStorage<(Guid Stream, Guid Sequence)>;
+	}
+
+	/// <summary>Whether this log can drop records before a position: over a blob store that deletes ranges (IndexedDB).</summary>
+	public bool CanTruncate => _ranges is not null;
+
+	/// <summary>The stream's records before <paramref name="before"/>, with their tags, in one call to the blob store.</summary>
+	public async Task DeleteBeforeAsync((Guid Stream, Guid Sequence) before, CancellationToken cancellationToken = default)
+	{
+		if (_ranges is null)
+		{
+			throw new NotSupportedException("BlobEventStorage: this blob store cannot delete a range; the log is not compacted.");
+		}
+		await _ranges.DeleteBeforeAsync(before.Stream, before, cancellationToken);
+		ForgetAttached();
 	}
 
 	/// <summary>The blob store's own signal when several writers share it (tabs over one IndexedDB); otherwise never raised.</summary>

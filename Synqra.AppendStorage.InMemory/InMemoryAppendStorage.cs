@@ -24,7 +24,7 @@ public static class InMemoryAppendStorageExtensions
 		return services;
 	}
 
-	private class InMemoryAppendStorage<T, TKey> : IAppendStorage<T, TKey>
+	private class InMemoryAppendStorage<T, TKey> : IAppendStorage<T, TKey>, ITruncatableAppendStorage<TKey>
 		where T : class
 		where TKey : notnull, IComparable<TKey>
 	{
@@ -47,6 +47,25 @@ public static class InMemoryAppendStorageExtensions
 			lock (_data)
 			{
 				_data.Add(_getKey(item), item);
+			}
+			return Task.CompletedTask;
+		}
+
+		public bool CanTruncate => true;
+
+		public Task DeleteBeforeAsync(TKey before, CancellationToken cancellationToken = default)
+		{
+			lock (_data)
+			{
+				// a two-part key's first part is its partition (the stream): only that partition's records go
+				var gone = _data.Keys
+					.Where(key => _data.Comparer.Compare(key, before) < 0 && (key is not ValueTuple<Guid, Guid> pair || before is not ValueTuple<Guid, Guid> cut || pair.Item1 == cut.Item1))
+					.ToList()
+					;
+				foreach (var key in gone)
+				{
+					_data.Remove(key);
+				}
 			}
 			return Task.CompletedTask;
 		}

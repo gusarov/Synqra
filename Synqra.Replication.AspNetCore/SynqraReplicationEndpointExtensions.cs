@@ -687,6 +687,39 @@ public static class SynqraReplicationEndpointExtensions
 					continue;
 				}
 
+				// A warm client compacting its log: the stream's state as of now, as a cold HELLO gets it, with this socket's pushes held
+				// so nothing committed after the cut reaches it before the snapshot ends.
+				if (operation is SnapshotRequest snapshotRequest)
+				{
+					using (await outbox.HoldPushesAsync(ctx.RequestAborted))
+					{
+						SnapshotTaken taken;
+						await broadcastGate.WaitAsync(ctx.RequestAborted);
+						try
+						{
+							taken = socketScope.Active.Contains(snapshotRequest.StreamId)
+								? await CutSnapshotAsync(snapshotRequest.StreamId)
+								: new SnapshotTaken(snapshotRequest.StreamId, null, "the connection does not replicate that stream", null);
+						}
+						finally
+						{
+							broadcastGate.Release();
+						}
+						try
+						{
+							await SendSnapshotAsync(outbox, taken);
+						}
+						finally
+						{
+							if (taken.Owned is { } owned)
+							{
+								await owned.DisposeAsync();
+							}
+						}
+					}
+					continue;
+				}
+
 				// Read only now, after the catch-up above: the answer tells the client its snapshot and backlog are all in.
 				if (operation is CatchUpRequest catchUp)
 				{
