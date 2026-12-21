@@ -155,6 +155,9 @@ internal class SynqraTestNode
 	/// <summary>The client's <see cref="EventReplicationConfig.ReceivedRunLimit"/>; null keeps the default.</summary>
 	public int? ReceivedRunLimit { get; init; }
 
+	/// <summary>The client's <see cref="EventReplicationConfig.CompactAfter"/>; null keeps the default.</summary>
+	public int? CompactAfter { get; init; }
+
 	/// <summary>Simulator master only: while true it holds every connect unanswered, as a proxy holding the upgrade of a master still starting.</summary>
 	public bool HangsConnects { get; set; }
 
@@ -760,6 +763,7 @@ internal class SynqraTestNode
 		public override TimeSpan HeartbeatTimeout => _node.HeartbeatTimeout ?? base.HeartbeatTimeout;
 		public override TimeSpan ConnectTimeout => _node.ConnectTimeout ?? base.ConnectTimeout;
 		public override int ReceivedRunLimit => _node.ReceivedRunLimit ?? base.ReceivedRunLimit;
+		public override int CompactAfter => _node.CompactAfter ?? base.CompactAfter;
 		// The master binds 127.0.0.1 only: "localhost" tries ::1 first, and on Windows each refused attempt costs about 2 s.
 		public override string? Endpoint => $"ws://127.0.0.1:{_node.Port}/api/synqra/ws?stream={_node.StreamId:D}";
 	}

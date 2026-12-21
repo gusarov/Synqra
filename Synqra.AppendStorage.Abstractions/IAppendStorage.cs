@@ -57,3 +57,16 @@ public interface IClearableAppendStorage
 {
 	Task ClearAllAsync(CancellationToken cancellationToken = default);
 }
+
+/// <summary>
+/// Optional capability: a client's local log drops one stream's records before a position, once a snapshot of its own at that
+/// position holds their state (log compaction). Like <see cref="IClearableAppendStorage"/>, only a disposable local copy offers it.
+/// </summary>
+public interface ITruncatableAppendStorage<TKey>
+{
+	/// <summary>Whether this log can drop records at all: a wrapper answers for what it wraps.</summary>
+	bool CanTruncate { get; }
+
+	/// <summary>Deletes every record of <paramref name="before"/>'s stream (its partition) ordered before it; the record itself stays.</summary>
+	Task DeleteBeforeAsync(TKey before, CancellationToken cancellationToken = default);
+}

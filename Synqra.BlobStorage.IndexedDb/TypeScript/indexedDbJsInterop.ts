@@ -538,6 +538,26 @@ export async function deleteByKey(
     await completion(transaction);
 }
 
+// Log compaction: one transaction deletes the partition's records before the key (a key range) and the tags that name them
+// (the tags are keyed by EventId, so their store is walked once and each tag's record key compared).
+export async function deleteBefore(databaseName: string, objectStoreName: string, storeName: string, partitionText: string, beforeKeyText: string): Promise<void> {
+    const opened = await initialize(databaseName, objectStoreName);
+    const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
+    const collection = transaction.objectStore(opened.objectStoreName);
+    collection.delete(IDBKeyRange.bound(getCompoundKey(storeName, partitionText), getCompoundKey(storeName, beforeKeyText), false, true));
+    const tags = collection.openCursor(storeRange(`${storeName}${tagSuffix}`));
+    tags.onsuccess = function (): void {
+        const cursor = tags.result;
+        if (cursor) {
+            const recordKey = cursor.value.json;
+            if (typeof recordKey === "string" && recordKey >= partitionText && recordKey < beforeKeyText) {
+                cursor.delete();
+            }
+            cursor.continue();
+        }
+    };
+    await completion(transaction);
+}
 // Used by resync recovery — wipes every record for this storeName only, not the whole
 // database (one per-stream database can hold records for more than one storeName, see
 // getCompoundKey), by deleting this storeName's key range and its tags.
