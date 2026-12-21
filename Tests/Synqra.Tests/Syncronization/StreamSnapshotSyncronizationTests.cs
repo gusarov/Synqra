@@ -149,8 +149,9 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 
 	/// <summary>
 	/// A browser log that lost events (TODO.md: a prod log held 12,928 of the master's 14,594) never got them back: a warm client is never
-	/// sent what is older than its watermark. Compaction folds the master's state as of now: what the client lacked is applied and logged,
-	/// and its next run, from the compacted log, holds the master's scene, the lost edits included.
+	/// sent what is older than its watermark. Compaction folds the master's state as of now: an entity it lacked is added and one it held
+	/// stale is rebuilt, both logged, and its next run, from the compacted log, holds the master's scene too. The same rebuild covers a
+	/// fold that runs after the compaction dropped records it had not read yet (a page folds once caught up).
 	/// </summary>
 	[Test]
 	[Arguments(false)]
@@ -193,7 +194,7 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 			await RunOnMasterAsync(master, store => RenameAsync(store, ids[10 + i % 10], $"renamed {i}"));
 		}
 		await WaitUntilAsync(() => Task.FromResult(log.First is StreamSnapshotEvent compacted && compacted.EventId != cold), "the client compacts");
-		await WaitUntilAsync(async () => (await DescribeAsync(holed)).Contains("a node the client's log loses"), "the compaction applies the node the client lacked");
+		await ExpectSameSceneAsync(holed, master, "the compaction rebuilds what the client lacked or held stale: the lost node and the lost rename");
 		await Task.Delay(500);
 		await holed.Host.StopAsync();
 
