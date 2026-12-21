@@ -160,6 +160,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	// The command of each own event this run sent and the master has not answered yet: its verdict names it. Under _skipSet.
 	readonly Dictionary<Guid, Guid> _awaitingVerdict = new Dictionary<Guid, Guid>();
 
+	// The local log position of each own event awaiting its verdict: an answer moves the persisted cursor there. Under _skipSet.
+	readonly Dictionary<Guid, Guid> _awaitingAt = new Dictionary<Guid, Guid>();
+
 	/// <inheritdoc />
 	public event Action<EventVerdict>? EventSettled;
 
@@ -252,6 +255,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				if (logHoldsEvents)
 				{
 					_eventReplicationState.LastEventIdFromMe = saved.LastEventIdFromMe;
+					_eventReplicationState.LastSequenceFromMe = saved.LastSequenceFromMe;
 					_eventReplicationState.ServerWatermark = saved.ServerWatermark;
 				}
 			}
@@ -398,8 +402,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			using var abortOnCut = cut.Token.Register(wsConnection.Abort); // a cut connection ends at once: its reader and sends fail, the pass ends
 			EmergencyLog.Default.Stage($"replication: connected (cursor {_eventReplicationState.ServerWatermark}, log ids {_skipList.Count})");
 			var connectedAt = Stopwatch.StartNew();
+			// Everything after the acknowledged event is offered again, read from its place in the log: re-reading the log from its
+			// start on every connection cost a large browser log seconds of IndexedDB beside the page's own fold.
 			_lastSentEventId = _eventReplicationState.LastEventIdFromMe;
-			_lastSentSequence = default;
+			_lastSentSequence = _eventReplicationState.LastSequenceFromMe;
 			ConnectionFrames = 0;
 			_catchUpRequest = Guid.CreateVersion7();
 			Volatile.Write(ref _probeSince, 0);
@@ -479,7 +485,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							break;
 						case EventAccepted accepted:
 							// Acks arrive in the order the events were sent, so the latest one is the cursor.
-							_eventReplicationState.LastEventIdFromMe = accepted.EventId;
+							Acknowledge(accepted.EventId);
 							await SaveStateAsync();
 							Settle(accepted.EventId, null);
 							break;
@@ -506,7 +512,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							// Refused for good: the cursor moves past it like on an ack, so it is not offered on every connect. Its local effect
 							// stays: the client's log holds only events, never a correction of its own; listeners hear the refusal and say so.
 							EmergencyLog.Default.LogWarning($"EventReplicationService: the master refused event {rejected.EventId}: {rejected.Reason}");
-							_eventReplicationState.LastEventIdFromMe = rejected.EventId;
+							Acknowledge(rejected.EventId);
 							await SaveStateAsync();
 							Settle(rejected.EventId, rejected.Reason);
 							break;
@@ -721,6 +727,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							if (_lastSentEventId == _eventReplicationState.LastEventIdFromMe)
 							{
 								_eventReplicationState.LastEventIdFromMe = ev.EventId;
+								_eventReplicationState.LastSequenceFromMe = ev.SequenceId;
 							}
 							_lastSentEventId = ev.EventId;
 							Passed(ev);
@@ -759,6 +766,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							lock (_skipSet)
 							{
 								_awaitingVerdict[ev.EventId] = ev.CommandId; // before the send: the master may answer before the send returns
+								_awaitingAt[ev.EventId] = ev.SequenceId;
 							}
 							await wsConnection.SendOperationAsync(_networkSerializationService, inv, bytes, _cts.Token);
 						}
@@ -1108,6 +1116,18 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			// Any listener's code may throw; the reader serves every other event, so a listener's failure is logged and stops here.
 			EmergencyLog.Default.LogError(ex, $"EventReplicationService: a listener failed on the verdict for event {eventId}; replication goes on.");
 		}
+	}
+
+	/// <summary>The master answered an own event: the persisted cursor moves to it and to its place in the log.</summary>
+	void Acknowledge(Guid eventId)
+	{
+		Guid sequence;
+		lock (_skipSet)
+		{
+			_awaitingAt.Remove(eventId, out sequence);
+		}
+		_eventReplicationState.LastEventIdFromMe = eventId;
+		_eventReplicationState.LastSequenceFromMe = sequence; // empty for an answer this run did not send: the next connection walks the log
 	}
 
 	/// <summary>Remembers where the send loop is in the local log, so its next read starts there.</summary>
@@ -1512,10 +1532,12 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 		_eventReplicationState.ServerWatermark = default;
 		_eventReplicationState.LastEventIdFromMe = default;
+		_eventReplicationState.LastSequenceFromMe = default;
 		lock (_skipSet)
 		{
 			_heldByMaster.Clear();
 			_awaitingVerdict.Clear();
+			_awaitingAt.Clear();
 		}
 		_lastSentEventId = default;
 		_lastSentSequence = default;

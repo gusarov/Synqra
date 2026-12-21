@@ -17,9 +17,10 @@ public sealed class LocalStorageReplicationStateStore(IJSRuntime js) : IEventRep
 		if (stored is not null)
 		{
 			var parts = stored.Split(':');
-			if (parts.Length == 3 && Guid.TryParse(parts[0], out var node) && Guid.TryParse(parts[1], out var sent) && Guid.TryParse(parts[2], out var watermark))
+			if (parts.Length is 3 or 4 && Guid.TryParse(parts[0], out var node) && Guid.TryParse(parts[1], out var sent) && Guid.TryParse(parts[2], out var watermark))
 			{
-				state = new EventReplicationState { MyNodeId = node, LastEventIdFromMe = sent, ServerWatermark = watermark, };
+				// a fourth id is where the acknowledged event sits in the log; without it the log is walked once
+				state = new EventReplicationState { MyNodeId = node, LastEventIdFromMe = sent, ServerWatermark = watermark, LastSequenceFromMe = parts.Length == 4 && Guid.TryParse(parts[3], out var at) ? at : default, };
 			}
 			else
 			{
@@ -31,7 +32,7 @@ public sealed class LocalStorageReplicationStateStore(IJSRuntime js) : IEventRep
 
 	public async Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
 	{
-		await js.InvokeVoidAsync("localStorage.setItem", cancellationToken, ComposeKey(streamId), $"{state.MyNodeId:N}:{state.LastEventIdFromMe:N}:{state.ServerWatermark:N}");
+		await js.InvokeVoidAsync("localStorage.setItem", cancellationToken, ComposeKey(streamId), $"{state.MyNodeId:N}:{state.LastEventIdFromMe:N}:{state.ServerWatermark:N}:{state.LastSequenceFromMe:N}");
 	}
 
 	string ComposeKey(Guid streamId) => $"synqra-contoso-replication-{streamId:N}";
