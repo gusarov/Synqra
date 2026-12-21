@@ -433,6 +433,48 @@ internal class OutboundCursorSyncronizationTests : BaseTest
 		await Assert.That(log.FullReads).IsEqualTo(fullReads).Because("later writes read only what follows the last sent event");
 	}
 
+	/// <summary>
+	/// A new connection offered again what follows the acknowledged event by reading the whole local log to find it: on a large
+	/// browser log every connect cost a second full IndexedDB read and deserialization beside the page's own fold (2026-12-21:
+	/// 100k events, 21.6 s waited, 14 s deserialized). It now reads from the acknowledged event's place in the log.
+	/// </summary>
+	[Test]
+	public async Task A_reconnect_reads_only_what_follows_the_acknowledged_event()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = new SynqraTestNode(streamId, builder => { }, masterHost: true) { AnswersCatchUp = false }; // never caught up: A cuts and connects again every second
+		await nodeMaster.Started;
+		var log = new CountingLog();
+		var remembered = new RecordingStateStore();
+		var nodeA = new SynqraTestNode(streamId, builder =>
+		{
+			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
+			builder.Services.AddSingleton<IEventReplicationStateStore>(remembered);
+		}) { Port = nodeMaster.Port, CatchUpTimeout = TimeSpan.FromSeconds(1) };
+		await nodeA.Started;
+		nodeA.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "acknowledged" });
+		await WaitUntilAsync(() => Task.FromResult(remembered.Saved?.LastSequenceFromMe != default), "the master acknowledges, and the cursor knows its place in the log");
+		var connections = nodeMaster.Connections;
+		var fullReads = log.FullReads;
+
+		await WaitUntilAsync(() => Task.FromResult(nodeMaster.Connections >= connections + 2), "A connects again, twice");
+
+		await Assert.That(log.FullReads).IsEqualTo(fullReads).Because("a new connection reads only what follows the acknowledged event");
+		var acknowledged = (await ReadEventsInOrderAsync(log)).Last();
+		await Assert.That(remembered.Saved!.LastEventIdFromMe).IsEqualTo(acknowledged.EventId);
+		await Assert.That(remembered.Saved.LastSequenceFromMe).IsEqualTo(acknowledged.SequenceId).Because("the next run starts there too");
+	}
+
+	async Task<List<Event>> ReadEventsInOrderAsync(CountingLog log)
+	{
+		var events = new List<Event>();
+		await foreach (var ev in log.GetAllAsync())
+		{
+			events.Add(ev);
+		}
+		return events;
+	}
+
 	/// <summary>An in-memory local log, keyed like a client's, that counts reads from the start.</summary>
 	sealed class CountingLog : IAppendStorage<Event, (Guid, Guid)>
 	{
@@ -671,6 +713,6 @@ internal class OutboundCursorSyncronizationTests : BaseTest
 			return Task.CompletedTask;
 		}
 
-		EventReplicationState Copy(EventReplicationState state) => new() { MyNodeId = state.MyNodeId, LastEventIdFromMe = state.LastEventIdFromMe, ServerWatermark = state.ServerWatermark };
+		EventReplicationState Copy(EventReplicationState state) => new() { MyNodeId = state.MyNodeId, LastEventIdFromMe = state.LastEventIdFromMe, LastSequenceFromMe = state.LastSequenceFromMe, ServerWatermark = state.ServerWatermark };
 	}
 }

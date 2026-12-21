@@ -10,5 +10,7 @@ public class EventReplicationState
 {
 	public Guid MyNodeId { get; set; } = Guid.NewGuid();
 	public Guid LastEventIdFromMe { get; set; }
+	/// <summary>Where <see cref="LastEventIdFromMe"/> sits in the local log: a connection reads only what follows it. Empty: not known, the log is walked once.</summary>
+	public Guid LastSequenceFromMe { get; set; }
 	public Guid ServerWatermark { get; set; }
 }
