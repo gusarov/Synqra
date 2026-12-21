@@ -134,8 +134,11 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>Event frames this run wrote to the server: a client never echoes what the master sent it.</summary>
 	public long FramesSent { get; private set; }
 
-	/// <summary>Stream snapshots this run received and stored in the local log (plans/snapshot.md).</summary>
+	/// <summary>Stream snapshots this run received and stored in the local log to load the stream's state (plans/snapshot.md); a compaction's are <see cref="SnapshotsCompacted"/>.</summary>
 	public long SnapshotsLoaded { get; private set; }
+
+	/// <summary>Snapshots of now this run asked for to compact its local log (plans/snapshot.md §6).</summary>
+	public long SnapshotsCompacted { get; private set; }
 
 	// The snapshot being received on this connection: its header, then its chunks, until its end.
 	SnapshotBegin? _snapshotHeader;
@@ -1096,9 +1099,13 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		if (_compactionRequest != default)
 		{
 			_compactionRequest = default;
-			_compactionSnapshot = snapshot; // the send loop drops the records before it once it has passed them
+			_compactionSnapshot = snapshot; // the send loop offers the records before it once it has passed them
+			SnapshotsCompacted++;
 		}
-		SnapshotsLoaded++;
+		else
+		{
+			SnapshotsLoaded++;
+		}
 		EmergencyLog.Default.Stage($"replication: snapshot {end.SnapshotId} stored, {end.RecordCount} records in {end.ChunkCount} chunks; the backlog after {end.Watermark} follows");
 		EventsReceived?.Invoke(); // the owner folds it in through the keeper
 		Wake();
