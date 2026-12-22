@@ -13,7 +13,7 @@
 		<NoWarn>$(NoWarn);NU1903</NoWarn> <!-- SQLite high severity vulnerability - suppress until pkg updated -->
 
 		<WarningsNotAsErrors>$(WarningsNotAsErrors);NU1605</WarningsNotAsErrors> <!-- Detected package downgrade -->
-		<WarningsAsErrors>$(WarningsAsErrors);8785</WarningsAsErrors> <!-- generator failed -->
+		<WarningsAsErrors>$(WarningsAsErrors);8784;8785</WarningsAsErrors> <!-- generator failed to initialize / failed -->
 
 		<ImplicitUsings>enable</ImplicitUsings>
 		<LangVersion>latest</LangVersion>
