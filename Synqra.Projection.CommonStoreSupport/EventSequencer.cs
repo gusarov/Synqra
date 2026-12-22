@@ -126,6 +126,9 @@ public sealed class EventSequencer
 		}
 	}
 
+	/// <summary>Drops the stream's clock (an erased stream): a later stamp needs a fresh seed from the log's tail.</summary>
+	public void Forget(Guid streamId) => _streams.TryRemove(streamId, out _);
+
 	StreamSequence Of(Guid streamId) => _streams.GetOrAdd(streamId, _ => new StreamSequence(_order));
 
 	sealed class StreamSequence(IComparer<Guid> order)

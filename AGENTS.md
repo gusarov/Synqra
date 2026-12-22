@@ -223,6 +223,12 @@ A client seeds a stream only when it can **prove** the stream is new: it created
 the master found its log empty. An empty local log proves nothing: no timeout, no "probably caught up", no offline
 fallback. Seed through `IStreamSeeder` + `StreamSeeding` (docs/model.md §10), never from a page or a component.
 
+## Erasing a stream
+
+A stream is erased whole, on the master, through `StreamErasure.EraseStreamAsync` (docs/model.md §11): tombstone first, then the
+endpoint, the projection, the provider and the log. An erased id is never written or seeded again; a store that cannot erase a
+stream throws, it is never skipped.
+
 ## A client on another build reloads (owner rule)
 
 A client on another build than its master reloads onto the master's build: `IEventReplicationService.ReloadRequired`, which

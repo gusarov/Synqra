@@ -11,8 +11,11 @@ namespace Synqra.AppendStorage.BlobStorage;
 /// <see cref="Event.EventId"/>, checked and written in one transaction. Tabs sharing the store then agree on one arrival
 /// order and keep one copy of each event without talking to each other. Over any other blob store it appends as the base.
 /// </summary>
-public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage
+public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, IStreamEraser, IErasedStreams
 {
+	readonly IBlobStorage<(Guid Stream, Guid Sequence)> _blobs;
+	// What this process read or wrote of a tombstone: one master serves a stream (docs/model.md §9).
+	readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, bool> _erased = new();
 	readonly ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>? _tailAppend;
 	readonly IUniqueTagIndex? _tags;
 	readonly IPeerAppendBlobStorage? _peers;
@@ -21,6 +24,7 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 	public BlobEventStorage(IBlobStorage<(Guid Stream, Guid Sequence)> blobStorage, ISbxSerializerFactory serializerFactory, JsonSerializerOptions? jsonMirrorOptions = null)
 		: base(blobStorage, serializerFactory, ev => (ev.StreamId, ev.SequenceId), jsonMirrorOptions, keepSchemaRecords: true) // schema records are the store's metadata: under the empty stream, before every event, in no stream
 	{
+		_blobs = blobStorage;
 		_tailAppend = blobStorage as ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>;
 		_tags = _tailAppend as IUniqueTagIndex;
 		_peers = blobStorage as IPeerAppendBlobStorage;
@@ -170,6 +174,49 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 		}
 		return last;
 	}
+
+	/// <summary>
+	/// Deletes every blob of the stream's partition. A tail-append store (a browser's IndexedDB, shared by its tabs) keeps unique tags
+	/// beside its blobs and is a client's copy: it is wiped whole (<see cref="BlobAppendStorage{T, TKey}.ClearAllAsync"/>), never one stream.
+	/// </summary>
+	public async Task EraseStreamAsync(Guid streamId, CancellationToken cancellationToken = default)
+	{
+		if (_tailAppend is not null)
+		{
+			throw new NotSupportedException($"{_blobs.GetType().Name} is a client's shared log: it is wiped whole, not one stream at a time.");
+		}
+		var keys = new List<(Guid Stream, Guid Sequence)>();
+		await foreach (var key in _blobs.EnumerateKeysAsync(streamId, default, cancellationToken))
+		{
+			keys.Add(key);
+		}
+		foreach (var key in keys)
+		{
+			await _blobs.DeleteBlobAsync(key, cancellationToken);
+		}
+	}
+
+	/// <summary>The tombstone is a metadata record of the storage, <c>.erased/{stream}</c>: the id and the time, nothing of the stream.</summary>
+	public async Task<bool> IsErasedAsync(Guid streamId, CancellationToken cancellationToken = default)
+	{
+		if (!_erased.TryGetValue(streamId, out var erased))
+		{
+			var stored = await _blobs.ReadMetadataAsync(BuildTombstonePath(streamId), cancellationToken) is not null;
+			erased = _erased.AddOrUpdate(streamId, stored, (_, marked) => marked || stored); // a mark made meanwhile wins
+		}
+		return erased;
+	}
+
+	public async Task MarkErasedAsync(Guid streamId, CancellationToken cancellationToken = default)
+	{
+		_erased[streamId] = true; // refused in this process from now on, before the record lands
+		if (await _blobs.ReadMetadataAsync(BuildTombstonePath(streamId), cancellationToken) is null)
+		{
+			await _blobs.WriteMetadataAsync(BuildTombstonePath(streamId), System.Text.Encoding.UTF8.GetBytes(DateTime.UtcNow.ToString("O")), cancellationToken);
+		}
+	}
+
+	string BuildTombstonePath(Guid streamId) => $".erased/{streamId:N}";
 
 	async Task<Guid> ScanLastSequenceAsync(Guid streamId, CancellationToken cancellationToken)
 	{

@@ -24,12 +24,13 @@ public static class InMemoryAppendStorageExtensions
 		return services;
 	}
 
-	private class InMemoryAppendStorage<T, TKey> : IAppendStorage<T, TKey>
+	private class InMemoryAppendStorage<T, TKey> : IAppendStorage<T, TKey>, IStreamEraser, IErasedStreams
 		where T : class
 		where TKey : notnull, IComparable<TKey>
 	{
 		private readonly Func<T, TKey> _getKey;
 		private readonly SortedDictionary<TKey, T> _data;
+		private readonly HashSet<Guid> _erased = new();
 
 		public InMemoryAppendStorage([FromKeyedServices("Synqra.AppendStorage.InMemory")] Func<T, TKey> getKey)
 		{
@@ -72,6 +73,40 @@ public static class InMemoryAppendStorageExtensions
 			{
 				yield return item.Value;
 			}
+		}
+
+		/// <summary>Drops every item keyed under the stream: a (stream, sequence) key's first part. Other keys have no stream to erase.</summary>
+		public Task EraseStreamAsync(Guid streamId, CancellationToken cancellationToken = default)
+		{
+			if (typeof(TKey) != typeof((Guid, Guid)))
+			{
+				throw new NotSupportedException($"In-memory storage keyed by {typeof(TKey).Name} has no stream to erase.");
+			}
+			lock (_data)
+			{
+				foreach (var key in _data.Keys.Where(k => ((ValueTuple<Guid, Guid>)(object)k).Item1 == streamId).ToArray())
+				{
+					_data.Remove(key);
+				}
+			}
+			return Task.CompletedTask;
+		}
+
+		public Task<bool> IsErasedAsync(Guid streamId, CancellationToken cancellationToken = default)
+		{
+			lock (_erased)
+			{
+				return Task.FromResult(_erased.Contains(streamId));
+			}
+		}
+
+		public Task MarkErasedAsync(Guid streamId, CancellationToken cancellationToken = default)
+		{
+			lock (_erased)
+			{
+				_erased.Add(streamId);
+			}
+			return Task.CompletedTask;
 		}
 
 		public Task<T> GetAsync(TKey key, CancellationToken cancellationToken = default)
