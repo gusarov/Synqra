@@ -52,7 +52,18 @@ public sealed class BlobReplicationStateStore(IBlobStorage<(Guid Stream, Guid Se
 			}
 			if (newest is not null) // null: a write since this save took its state, or a newer one
 			{
-				await storage.WriteMetadataAsync(ComposePath(streamId), newest, cancellationToken);
+				try
+				{
+					await storage.WriteMetadataAsync(ComposePath(streamId), newest, cancellationToken);
+				}
+				catch
+				{
+					lock (_pending)
+					{
+						_pending.TryAdd(streamId, newest); // the next save writes it, unless a newer one is waiting
+					}
+					throw;
+				}
 			}
 		}
 		finally

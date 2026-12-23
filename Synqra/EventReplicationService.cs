@@ -269,7 +269,19 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	{
 		if (_stateStore is not null && !_ended)
 		{
-			await _stateStore.SaveAsync(StreamKey, _eventReplicationState, _cts.Token);
+			try
+			{
+				await _stateStore.SaveAsync(StreamKey, _eventReplicationState, _cts.Token);
+			}
+			catch (OperationCanceledException)
+			{
+				throw;
+			}
+			catch (Exception ex) // any store's failure: another tab's write of the same record refuses it, in IndexedDB a JSException
+			{
+				// Tolerable: the kept state is older than this one, which costs a resend at most; the next save tries again.
+				EmergencyLog.Default.LogWarning(ex, $"EventReplicationService: the replication state of stream {StreamKey} was not saved; the kept one is older.");
+			}
 		}
 	}
 
@@ -418,6 +430,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			var arrived = new List<Event>();
 			var arrivedWatermark = default(Guid);
 			var arrivedFrames = 0;
+			var acknowledged = false; // an acknowledgement moved the cursor since the state was last saved
 
 			async Task Reader()
 			{
@@ -454,6 +467,11 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					if (!receiving.IsCompleted || arrivedFrames >= Math.Max(1, _config.ReceivedRunLimit))
 					{
 						await StoreArrivedAsync(); // nothing more is buffered: what came is stored while the next frame is awaited
+						if (acknowledged)
+						{
+							acknowledged = false;
+							await SaveStateAsync(); // once per run of acknowledgements, not per acknowledgement
+						}
 					}
 					var bytes = await receiving;
 					if (bytes == null || bytes.Length == 0)
@@ -486,7 +504,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 						case EventAccepted accepted:
 							// Acks arrive in the order the events were sent, so the latest one is the cursor.
 							Acknowledge(accepted.EventId);
-							await SaveStateAsync();
+							acknowledged = true; // saved once nothing more is buffered
 							Settle(accepted.EventId, null);
 							break;
 						case SnapshotBegin begin:
@@ -513,7 +531,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							// stays: the client's log holds only events, never a correction of its own; listeners hear the refusal and say so.
 							EmergencyLog.Default.LogWarning($"EventReplicationService: the master refused event {rejected.EventId}: {rejected.Reason}");
 							Acknowledge(rejected.EventId);
-							await SaveStateAsync();
+							acknowledged = true;
 							Settle(rejected.EventId, rejected.Reason);
 							break;
 						default:

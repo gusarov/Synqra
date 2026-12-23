@@ -81,6 +81,92 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 		await Assert.That((await states.LoadAsync(streamId))?.ServerWatermark).IsEqualTo(marks[^1]);
 	}
 
+	/// <summary>
+	/// Another tab writes the same stream's state between this tab's delete and add, so this tab's save is refused. That only keeps an
+	/// older state: the tab still takes the master's events and raises EventsReceived, its writes still leave and settle.
+	/// </summary>
+	[Test]
+	public async Task A_save_another_tab_refuses_stops_nothing()
+	{
+		var streamId = Guid.NewGuid();
+		var master = new SynqraTestNode(streamId, builder => { }, masterHost: true, useRealEndpoint: true);
+		await master.Started;
+		var store = new SharedBrowserLogTests.SharedTailStore();
+		var client = await StartClientAsync(master, streamId, store.OpenTab());
+		var rival = new BlobReplicationStateStore(store.OpenTab());
+		var received = 0;
+		Replication(client).EventsReceived += () => Interlocked.Increment(ref received);
+		var settled = new System.Collections.Concurrent.ConcurrentDictionary<Guid, EventVerdict>();
+		Replication(client).EventSettled += verdict => settled[verdict.EventId] = verdict;
+		var refusing = true;
+		var refused = 0;
+		Func<Task>? refuse = null;
+		refuse = async () =>
+		{
+			await rival.SaveAsync(streamId, new EventReplicationState()); // the other tab's write lands first: this one's add is refused
+			Interlocked.Increment(ref refused);
+			if (refusing)
+			{
+				store.BeforeNextWrite = refuse;
+			}
+		};
+		store.BeforeNextWrite = refuse;
+
+		master.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "from the master" });
+		await WaitUntilAsync(() => SubjectsOf(client).Contains("from the master") && Volatile.Read(ref received) > 0, "the client takes the master's event and says so");
+		for (var i = 0; i < 3; i++)
+		{
+			var before = (await EventsAsync(client.Events)).Select(ev => ev.EventId).ToHashSet();
+			client.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = $"from the client {i}" });
+			var mine = (await EventsAsync(client.Events)).Where(ev => !before.Contains(ev.EventId)).Select(ev => ev.EventId).ToList();
+			await WaitUntilAsync(async () => mine.Count > 0 && mine.All(settled.ContainsKey) && mine.All((await EventsAsync(master.Events)).Select(ev => ev.EventId).ToHashSet().Contains), $"write {i} leaves, the master stores it and it settles");
+		}
+		refusing = false;
+		await Assert.That(Volatile.Read(ref refused)).IsGreaterThan(0).Because("saves were refused meanwhile");
+	}
+
+	/// <summary>A save waits for the one being written: two at once would add the same copy twice (the stand-in's write is slowed here).</summary>
+	[Test]
+	public async Task Saves_of_one_tab_do_not_overlap()
+	{
+		var store = new SharedBrowserLogTests.SharedTailStore();
+		var states = new BlobReplicationStateStore(store.OpenTab());
+		var streamId = Guid.NewGuid();
+		store.BeforeNextWrite = () => Task.Delay(200);
+		var first = new EventReplicationState { ServerWatermark = Guid.CreateVersion7(), };
+		var second = new EventReplicationState { MyNodeId = first.MyNodeId, ServerWatermark = Guid.CreateVersion7(), };
+		var saving = states.SaveAsync(streamId, first);
+		await Task.Delay(50); // the first is in its write
+		await states.SaveAsync(streamId, second);
+		await saving;
+		await Assert.That((await states.LoadAsync(streamId))?.ServerWatermark).IsEqualTo(second.ServerWatermark);
+	}
+
+	/// <summary>
+	/// A refused write is not lost: a newer save queued behind it found its state taken by that write, and writes it once it is back.
+	/// </summary>
+	[Test]
+	public async Task A_refused_write_is_written_by_the_save_queued_behind_it()
+	{
+		var store = new SharedBrowserLogTests.SharedTailStore();
+		var states = new BlobReplicationStateStore(store.OpenTab());
+		var other = new BlobReplicationStateStore(store.OpenTab());
+		var streamId = Guid.NewGuid();
+		store.BeforeNextWrite = async () =>
+		{
+			await Task.Delay(200); // a write in progress, while two more saves queue
+			store.BeforeNextWrite = () => other.SaveAsync(streamId, new EventReplicationState()); // the next write is refused
+		};
+		var busy = states.SaveAsync(streamId, new EventReplicationState { ServerWatermark = Guid.CreateVersion7(), });
+		var refused = states.SaveAsync(streamId, new EventReplicationState { ServerWatermark = Guid.CreateVersion7(), });
+		var newest = new EventReplicationState { ServerWatermark = Guid.CreateVersion7(), };
+		var queued = states.SaveAsync(streamId, newest); // its state is the one the refused write takes
+		await busy;
+		await Assert.ThrowsAsync<ArgumentException>(async () => await refused); // the stand-in refuses a taken key as IndexedDB does
+		await queued;
+		await Assert.That((await states.LoadAsync(streamId))?.ServerWatermark).IsEqualTo(newest.ServerWatermark);
+	}
+
 	async Task<SynqraTestNode> StartClientAsync(SynqraTestNode master, Guid streamId, SharedBrowserLogTests.SharedTailStore.Tab tab)
 	{
 		var node = new SynqraTestNode(streamId, builder =>
