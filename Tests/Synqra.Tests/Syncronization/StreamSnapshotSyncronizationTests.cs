@@ -756,8 +756,9 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 		var log = new TruncatableLog();
 		var client = await StartClientAsync(master, streamId, compactAfter: 0, configure: builder => builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log));
 		await ExpectSameSceneAsync(client, master, "the client holds the master's scene");
-		var records = log.Count;
 		var compaction = (IEventLogCompaction)client.Host.Services.GetRequiredService<IEventLog>();
+		await client.Host.StopAsync(); // its keeper compacts in the background: only this test drives the log now
+		var records = log.Count;
 		var cut = Guid.CreateVersion7();
 		compaction.OfferCut(streamId, cut);
 		log.FailsNextDelete = true;
