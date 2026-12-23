@@ -115,6 +115,61 @@ public class SceneReplicationBrowserTests : BrowserTest
 		Assert.That(rate, Is.GreaterThan(400), "events a second while the backlog arrives");
 	}
 
+	// ---------------------------------------------------------------- log compaction
+
+	/// <summary>
+	/// A browser whose log grows past its snapshot compacts it over real IndexedDB: it asks for the stream's state as of now, keeps it at
+	/// the log's tail and drops the records before it (deleteBefore). The page holds the master's scene throughout, and the next load
+	/// folds the compacted log and resumes from its watermark.
+	/// </summary>
+	[Test]
+	public async Task A_browser_compacts_its_log_over_IndexedDB_and_the_next_load_folds_it()
+	{
+		var stream = Guid.NewGuid();
+		await BuildOnServerAsync(stream, "compacted", 20);
+		var page = await (await NewContext()).NewPageAsync();
+		await page.GotoAsync(ComposeSceneUrl(stream) + "&compact=30");
+		await WaitReadyAsync(page);
+		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
+
+		using (var response = await _server.PostAsJsonAsync($"api/streams/{stream:D}/scene/churn", new { edits = 80, batchSize = 10, }))
+		{
+			response.EnsureSuccessStatusCode();
+		}
+		await Expect(page.GetByTestId("compactions")).Not.ToHaveTextAsync("0", new() { Timeout = 60_000, });
+		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
+		var frames = await ReadCounterAsync(page, "frames");
+		var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+		var records = await CountLogRecordsAsync(page, stream);
+		while (records >= frames && DateTime.UtcNow < deadline)
+		{
+			await Task.Delay(250);
+			records = await CountLogRecordsAsync(page, stream);
+		}
+		Assert.That(records, Is.LessThan(frames), $"records before the new snapshot are gone: uncompacted, the log holds the cold snapshot and every one of the {frames} frames");
+
+		await RenameOnServerAsync(stream, "renamed after the compaction");
+		await page.ReloadAsync();
+		await WaitReadyAsync(page);
+		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
+		Assert.That(await ReadCounterAsync(page, "snapshots"), Is.EqualTo(0), "the next load folds the compacted log and resumes from its watermark");
+	}
+
+	// The records of the stream's log in IndexedDB, its tags and metadata left out.
+	async Task<int> CountLogRecordsAsync(IPage page, Guid stream)
+		=> await page.EvaluateAsync<int>(@"async name => {
+			let count = 0;
+			for (const info of await indexedDB.databases()) {
+				const db = await new Promise((resolve, reject) => { const r = indexedDB.open(info.name); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+				for (const storeName of db.objectStoreNames) {
+					const all = await new Promise((resolve, reject) => { const r = db.transaction(storeName).objectStore(storeName).getAll(); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+					count += all.filter(x => x.storeName === name).length;
+				}
+				db.close();
+			}
+			return count;
+		}", $"Events-{stream:N}");
+
 	// ---------------------------------------------------------------- both
 
 	[Test]
