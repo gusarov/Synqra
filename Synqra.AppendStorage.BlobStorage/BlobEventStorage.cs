@@ -11,7 +11,7 @@ namespace Synqra.AppendStorage.BlobStorage;
 /// <see cref="Event.EventId"/>, checked and written in one transaction. Tabs sharing the store then agree on one arrival
 /// order and keep one copy of each event without talking to each other. Over any other blob store it appends as the base.
 /// </summary>
-public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, ITruncatableAppendStorage<(Guid Stream, Guid Sequence)>
+public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, ITruncatableAppendStorage<(Guid Stream, Guid Sequence)>, ITailAppendStorage<Event, (Guid Stream, Guid Sequence)>
 {
 	readonly ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>? _tailAppend;
 	readonly IUniqueTagIndex? _tags;
@@ -93,6 +93,24 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 				Attach(item);
 			}
 		}
+	}
+
+	/// <summary>Whether this log appends at an expected tail: over a tail-append store (IndexedDB).</summary>
+	public bool CanAppendAtTail => _tailAppend is not null;
+
+	/// <summary>Stamped after <paramref name="expectedTail"/> and written only while it is still the stream's last record, in one transaction.</summary>
+	public async Task<bool> AppendAtTailAsync(Event item, (Guid Stream, Guid Sequence) expectedTail, CancellationToken cancellationToken = default)
+	{
+		var tails = _tailAppend ?? throw new NotSupportedException("BlobEventStorage: this blob store cannot append at an expected tail.");
+		await PrepareAsync(cancellationToken);
+		_stamps.CreateVersion7OrApprove(expectedTail.Sequence);
+		item.SequenceId = _stamps.CreateVersion7();
+		var outcome = await tails.AppendAtTailAsync((item.StreamId, item.SequenceId), Serialize(item), JsonMirrorOf(item), item.EventId.ToString("N"), expectedTail, cancellationToken);
+		if (outcome == TailAppendResult.Appended)
+		{
+			Attach(item);
+		}
+		return outcome == TailAppendResult.Appended;
 	}
 
 	/// <summary>

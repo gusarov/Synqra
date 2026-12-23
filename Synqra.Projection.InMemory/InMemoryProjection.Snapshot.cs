@@ -18,26 +18,61 @@ public partial class InMemoryProjection
 	/// A snapshot folded into a projection that already holds state is a compaction's (plans/snapshot.md §6): the master's state as of
 	/// now. Every entity that differs from it (an entity, facet or link missing or with other data, or one only here) is rebuilt from it,
 	/// and the difference is logged once at Warning with the ids: a browser log that lost events (TODO.md, "Missing events in a browser
-	/// log") heals and says so, and events the compaction dropped before this fold read them are not lost.
+	/// log") heals and says so, and events the compaction dropped before this fold read them are not lost. Such a snapshot is decoded whole
+	/// first: one this build cannot read in full changes nothing (a record it misses would count as "only here" and be removed), and its
+	/// cut is withdrawn, so the records before it stay. This projection's own events after it in the log, applied when submitted, are
+	/// applied again: the snapshot was cut before them and its rebuild undid them.
 	/// </remarks>
 	public async Task VisitAsync(StreamSnapshotEvent ev, EventVisitorContext ctx)
 	{
-		var reader = new SnapshotChunkReader(new SnapshotSchema(_serializerFactory).CreateReader(ev.Header));
+		var comparing = !_attachedObjectsById.IsEmpty;
 		var records = new List<SnapshotRecord>();
 		var skipped = 0L;
-		foreach (var chunk in ev.Chunks.OrderBy(x => x.Index))
+		var incomplete = false;
+		SnapshotChunkReader? reader = null;
+		try
+		{
+			reader = new SnapshotChunkReader(new SnapshotSchema(_serializerFactory).CreateReader(ev.Header));
+		}
+		catch (SnapshotSchemaRefusedException refused)
+		{
+			if (!comparing)
+			{
+				throw;
+			}
+			EmergencyLog.Default.LogError(refused, $"InMemoryProjection: snapshot {ev.Header.SnapshotId} of stream {StreamId} has a header this build refuses.");
+			incomplete = true;
+		}
+		foreach (var chunk in reader is null ? Enumerable.Empty<SnapshotChunk>() : ev.Chunks.OrderBy(x => x.Index))
 		{
 			try
 			{
-				records.AddRange(reader.Read(chunk));
+				records.AddRange(reader!.Read(chunk));
 			}
 			catch (Exception ex)
 			{
+				// Tolerable on a cold fold: the client is never sent the snapshot's state again, so the records after a bad chunk still count.
 				EmergencyLog.Default.LogError(ex, $"InMemoryProjection: chunk {chunk.Index} of snapshot {ev.Header.SnapshotId} of stream {StreamId} does not decode; its {chunk.Count} records are stepped over.");
 				skipped += chunk.Count;
+				incomplete = true;
 			}
 		}
-		var comparing = !_attachedObjectsById.IsEmpty;
+		if (comparing && incomplete)
+		{
+			EmergencyLog.Default.LogError($"InMemoryProjection: compaction snapshot {ev.Header.SnapshotId} of stream {StreamId} does not decode in full; it changes nothing here and the records before it stay.");
+			if (_eventStorage is IEventLogCompaction compaction)
+			{
+				compaction.WithdrawCut(StreamId, ev.SequenceId);
+			}
+		}
+		else
+		{
+			await FoldSnapshotAsync(ev, records, comparing, skipped);
+		}
+	}
+
+	async Task FoldSnapshotAsync(StreamSnapshotEvent ev, List<SnapshotRecord> records, bool comparing, long skipped)
+	{
 		var rebuilt = comparing ? await RemoveDifferingAsync(ev, records) : 0;
 		var owners = new Dictionary<Guid, (TypeMetadata Type, Guid Version)>();
 		var applied = 0L;
@@ -58,6 +93,10 @@ public partial class InMemoryProjection
 			{
 				skipped++;
 			}
+		}
+		if (comparing)
+		{
+			_ownAhead.Clear(); // own events after it in the log are applied again as the catch-up reaches them
 		}
 		EmergencyLog.Default.Stage($"projection {StreamId}: snapshot at {ev.Header.Watermark} applied, {applied} records, {owners.Count} entities, {skipped} stepped over{(comparing ? $", {rebuilt} entities rebuilt" : "")}");
 	}

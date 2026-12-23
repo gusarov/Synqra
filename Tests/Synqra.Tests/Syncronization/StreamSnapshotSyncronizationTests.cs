@@ -664,11 +664,29 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 
 	/// <summary>The host's state store, in memory: what a client saved is what its next run loads.</summary>
 	/// <summary>A client's local log in memory, in arrival order, that drops records like IndexedDB does when compacted, and loses events on request.</summary>
-	sealed class TruncatableLog : IAppendStorage<Event, (Guid, Guid)>, ITruncatableAppendStorage<(Guid, Guid)>
+	sealed class TruncatableLog : IAppendStorage<Event, (Guid, Guid)>, ITruncatableAppendStorage<(Guid, Guid)>, ITailAppendStorage<Event, (Guid, Guid)>
 	{
 		readonly SortedDictionary<(Guid, Guid), Event> _events = new(Comparer<(Guid, Guid)>.Create((a, b) => a.Item1.CompareBigEndian(b.Item1) is var first && first != 0 ? first : a.Item2.CompareBigEndian(b.Item2)));
 
 		public bool CanTruncate => true;
+
+		public bool CanAppendAtTail => true;
+
+		/// <summary>As IndexedDB's appendAtTail: only while the stream's last record is still <paramref name="expectedTail"/>.</summary>
+		public Task<bool> AppendAtTailAsync(Event item, (Guid, Guid) expectedTail, CancellationToken cancellationToken = default)
+		{
+			var appended = false;
+			lock (_events)
+			{
+				var tail = _events.Keys.LastOrDefault(key => key.Item1 == item.StreamId);
+				if (tail == expectedTail && !_events.Values.Any(x => x.EventId == item.EventId))
+				{
+					_events.Add((item.StreamId, item.SequenceId), item);
+					appended = true;
+				}
+			}
+			return Task.FromResult(appended);
+		}
 
 		public int Count
 		{
