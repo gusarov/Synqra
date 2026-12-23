@@ -30,8 +30,22 @@ public sealed class BlobReplicationStateStore(IBlobStorage<(Guid Stream, Guid Se
 		return state;
 	}
 
+	// One write at a time: a write replaces the copy that is not current (delete, then add), so two at once would add one key twice.
+	readonly SemaphoreSlim _writes = new(1, 1);
+
 	public async Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
-		=> await storage.WriteMetadataAsync(ComposePath(streamId), JsonSerializer.SerializeToUtf8Bytes(state, EventReplicationStateJsonContext.Default.EventReplicationState), cancellationToken);
+	{
+		var bytes = JsonSerializer.SerializeToUtf8Bytes(state, EventReplicationStateJsonContext.Default.EventReplicationState); // as it stands now
+		await _writes.WaitAsync(cancellationToken);
+		try
+		{
+			await storage.WriteMetadataAsync(ComposePath(streamId), bytes, cancellationToken);
+		}
+		finally
+		{
+			_writes.Release();
+		}
+	}
 
 	string ComposePath(Guid streamId) => $".replication/{streamId:N}";
 }
