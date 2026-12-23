@@ -90,7 +90,7 @@ public class WarmLoadBenchmarkTests : BrowserTest
 
 	async Task OpenAsync(IPage page, Guid stream)
 	{
-		await page.GotoAsync(new Uri(_server.BaseAddress!, $"scene?stream={stream:D}&quiet=true&trace=1&keep=1").ToString());
+		await page.GotoAsync(new Uri(_server.BaseAddress!, $"scene?stream={stream:D}&quiet=true&trace=1").ToString());
 		await Expect(page.GetByTestId("ready")).ToBeVisibleAsync(new() { Timeout = 300_000, });
 	}
 

@@ -77,6 +77,56 @@ public class SceneReplicationBrowserTests : BrowserTest
 		Assert.That(await ReadCounterAsync(page, "snapshots"), Is.EqualTo(0), "a warm browser resumes from its watermark");
 	}
 
+	// ---------------------------------------------------------------- the replication state
+
+	/// <summary>
+	/// The browser's replication state is a metadata record of its log's own IndexedDB store, not localStorage: a reload resumes from the
+	/// watermark it names, and clearing the store clears it with the records it describes.
+	/// </summary>
+	[Test]
+	public async Task A_browsers_replication_state_lives_in_its_logs_store_and_goes_with_it()
+	{
+		var stream = Guid.NewGuid();
+		await BuildOnServerAsync(stream, "kept", 10);
+		var page = await (await NewContext()).NewPageAsync();
+		await OpenAsync(page, stream);
+		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
+		await Expect(page.GetByTestId("caught-up")).ToHaveTextAsync("caught up", new() { Timeout = 30_000, });
+		Assert.That(await FindStateRecordsAsync(page, stream, clear: false), Is.GreaterThan(0), "the state is a record of the log's store");
+		Assert.That(await page.EvaluateAsync<int>("() => Object.keys(localStorage).filter(k => k.includes('replication')).length"), Is.EqualTo(0), "and nothing of it is in localStorage");
+
+		await RenameOnServerAsync(stream, "renamed while the page was away");
+		await page.ReloadAsync();
+		await WaitReadyAsync(page);
+		await WaitForSceneAsync(page, await ReadServerSceneAsync(stream));
+		Assert.That(await ReadCounterAsync(page, "snapshots"), Is.EqualTo(0), "a reload resumes from the watermark the state names");
+
+		await FindStateRecordsAsync(page, stream, clear: true);
+		Assert.That(await FindStateRecordsAsync(page, stream, clear: false), Is.EqualTo(0), "clearing the log's store clears its state");
+	}
+
+	// The metadata records of the stream's log that hold replication state; with clear, the store is cleared first (clearStore).
+	async Task<int> FindStateRecordsAsync(IPage page, Guid stream, bool clear)
+		=> await page.EvaluateAsync<int>(@"async ([name, clear]) => {
+			const module = await import(new URL('_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js', document.baseURI).href);
+			let count = 0;
+			for (const info of await indexedDB.databases()) {
+				const db = await new Promise((resolve, reject) => { const r = indexedDB.open(info.name); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+				const stores = Array.from(db.objectStoreNames);
+				db.close();
+				for (const objectStore of stores) {
+					if (clear) {
+						await module.clearStore(info.name, objectStore, name);
+					}
+					const reopened = await new Promise((resolve, reject) => { const r = indexedDB.open(info.name); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+					const all = await new Promise((resolve, reject) => { const r = reopened.transaction(objectStore).objectStore(objectStore).getAll(); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+					reopened.close();
+					count += all.filter(x => x.storeName === name && typeof x.json === 'string' && x.json.includes('.replication/')).length;
+				}
+			}
+			return count;
+		}", new object[] { $"Events-{stream:N}", clear, });
+
 	// ---------------------------------------------------------------- a warm load behind a large backlog
 
 	/// <summary>
