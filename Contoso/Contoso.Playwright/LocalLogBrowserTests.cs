@@ -356,7 +356,7 @@ public class LocalLogBrowserTests : BrowserTest
 			})
 			""", storeName);
 
-	// The first byte of every blob of a store, in key order. A store has a database of its own.
+	// The first byte of every blob of a store, in key order, but the replicator's state (a metadata record of its own). A store has a database of its own.
 	async Task<int[]> ReadFirstBytesAsync(IPage page, string storeName)
 		=> await page.EvaluateAsync<int[]>(
 			"""
@@ -368,7 +368,7 @@ public class LocalLogBrowserTests : BrowserTest
 					const prefix = storeName + '§';
 					const request = db.transaction('blobs', 'readonly').objectStore('blobs').getAll(IDBKeyRange.bound(prefix, prefix + '￿'));
 					request.onerror = () => reject(request.error);
-					request.onsuccess = () => { db.close(); resolve(request.result.map(r => r.bin[0])); };
+					request.onsuccess = () => { db.close(); resolve(request.result.filter(r => !(typeof r.json === 'string' && r.json.includes('.replication/'))).map(r => r.bin[0])); };
 				};
 			})
 			""", storeName);
