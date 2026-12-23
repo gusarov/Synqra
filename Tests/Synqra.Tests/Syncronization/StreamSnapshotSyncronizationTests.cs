@@ -367,6 +367,247 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 		await Assert.That(await CountEventsAsync(client)).IsEqualTo(1).Because("the client's log holds the snapshot record alone");
 	}
 
+	// ---------------------------------------------------------------- compaction safety (review of #230)
+
+	/// <summary>
+	/// An own write made after the client asked for its compaction snapshot and before the snapshot came: the snapshot was cut without it,
+	/// so it is not stored at the log's tail, where its fold would undo the edit or remove the new node as "only here". The write stands
+	/// live and on the next run.
+	/// </summary>
+	[Test]
+	[Arguments(false)]
+	[Arguments(true)]
+	public async Task An_own_write_made_while_the_compaction_snapshot_is_cut_is_kept(bool createsNode)
+	{
+		var streamId = Guid.NewGuid();
+		var stall = new SnapshotStall();
+		var master = await StartMasterAsync(streamId, false, builder => builder.Services.AddSingleton<IStreamSnapshotSource>(sp => stall.Wrap(new InMemoryStreamSnapshotSource(sp.GetRequiredService<IProjectionProvider>()))));
+		var ids = await BuildSceneAsync(master, SceneNodes);
+		var shared = new SharedBrowserLogTests.SharedTailStore(); // serialized, as IndexedDB keeps it: the next run reads its own copies
+		var state = new RecordingStateStore();
+		var client = await StartClientAsync(master, streamId, compactAfter: 30, configure: builder =>
+		{
+			ShareLog(builder, shared);
+			builder.Services.AddSingleton<IEventReplicationStateStore>(state);
+		});
+		await ExpectSameSceneAsync(client, master, "the client holds the master's scene");
+
+		stall.Arm();
+		for (var i = 0; i < 20; i++)
+		{
+			await RunOnMasterAsync(master, store => RenameAsync(store, ids[i % 10], $"renamed {i}"));
+		}
+		await stall.Stalled.WaitAsync(TimeSpan.FromSeconds(30));
+		if (createsNode)
+		{
+			var id = client.StoreContext.IdProvider.CreateComponentId();
+			await AddAsync(client.StoreContext, id, id, new SnapshotSceneNode { Name = "made during the cut", Size = 1, });
+		}
+		else
+		{
+			await RenameAsync(client.StoreContext, ids[20], "edited during the cut");
+		}
+		stall.Release();
+		await ExpectSameSceneAsync(client, master, "the write made during the cut stands, and the master has it");
+		await Task.Delay(1000); // a compaction round that would have folded the snapshot over it
+		await ExpectSameSceneAsync(client, master, "still, once the snapshot is in");
+		await client.Host.StopAsync();
+
+		var next = await StartClientAsync(master, streamId, compactAfter: 0, configure: builder =>
+		{
+			ShareLog(builder, shared);
+			builder.Services.AddSingleton<IEventReplicationStateStore>(new RecordingStateStore(state.Saved));
+		});
+		await ExpectSameSceneAsync(next, master, "the next run, from the log, holds the write");
+	}
+
+	/// <summary>
+	/// Two tabs over one log: tab B stores a write tab A has not seen while A's compaction snapshot is cut. A's snapshot lacks it, so it
+	/// is not stored after it and the records before it are not dropped; the write stands in both tabs and on the next run.
+	/// </summary>
+	[Test]
+	public async Task Another_tabs_record_stored_while_the_compaction_snapshot_is_cut_is_kept()
+	{
+		var streamId = Guid.NewGuid();
+		var stall = new SnapshotStall();
+		var master = await StartMasterAsync(streamId, false, builder => builder.Services.AddSingleton<IStreamSnapshotSource>(sp => stall.Wrap(new InMemoryStreamSnapshotSource(sp.GetRequiredService<IProjectionProvider>()))));
+		var ids = await BuildSceneAsync(master, SceneNodes);
+		var shared = new SharedBrowserLogTests.SharedTailStore();
+		var a = await StartClientAsync(master, streamId, compactAfter: 30, configure: builder => ShareLog(builder, shared));
+		await ExpectSameSceneAsync(a, master, "tab A holds the master's scene");
+		var b = await StartClientAsync(master, streamId, compactAfter: 0, configure: builder => ShareLog(builder, shared));
+		await ExpectSameSceneAsync(b, master, "tab B holds the master's scene");
+
+		stall.Arm();
+		for (var i = 0; i < 20; i++)
+		{
+			await RunOnMasterAsync(master, store => RenameAsync(store, ids[i % 10], $"renamed {i}"));
+		}
+		await stall.Stalled.WaitAsync(TimeSpan.FromSeconds(30));
+		await RunOnMasterAsync(master, store => RenameAsync(store, ids[20], "written while A's snapshot is cut")); // B stores it; A's pushes are held
+		await ExpectSameSceneAsync(b, master, "tab B holds the write");
+		stall.Release();
+		await ExpectSameSceneAsync(a, master, "tab A holds the write");
+		await Task.Delay(1000);
+		await ExpectSameSceneAsync(a, master, "still, once A's snapshot is in");
+		await ExpectSameSceneAsync(b, master, "and in tab B");
+		await a.Host.StopAsync();
+		await b.Host.StopAsync();
+
+		var next = await StartClientAsync(master, streamId, compactAfter: 0, configure: builder => ShareLog(builder, shared));
+		await ExpectSameSceneAsync(next, master, "the next run, from the shared log, holds the write");
+	}
+
+	/// <summary>
+	/// A compaction snapshot this build cannot decode in full changes nothing in a projection that holds the stream: a record it misses
+	/// would count as "only here" and its entity be removed. Its cut is withdrawn, so the records before it stay.
+	/// </summary>
+	[Test]
+	public async Task A_compaction_snapshot_that_does_not_decode_changes_nothing_and_keeps_the_log()
+	{
+		var streamId = Guid.NewGuid();
+		var master = await StartMasterAsync(streamId, false);
+		await BuildSceneAsync(master, SceneNodes);
+		var log = new TruncatableLog();
+		var client = await StartClientAsync(master, streamId, compactAfter: 0, configure: builder => builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log));
+		await ExpectSameSceneAsync(client, master, "the client holds the master's scene");
+		var cold = (StreamSnapshotEvent)log.First!;
+		var before = await DescribeAsync(client);
+		var broken = new StreamSnapshotEvent
+		{
+			EventId = Guid.CreateVersion7(),
+			CommandId = Guid.CreateVersion7(),
+			StreamId = streamId,
+			SequenceId = Guid.CreateVersion7(),
+			Header = cold.Header,
+			Chunks = cold.Chunks.Select(chunk => new SnapshotChunk { SnapshotId = chunk.SnapshotId, Index = chunk.Index, Count = chunk.Count, Payload = chunk.Payload.ToArray().Take(5).ToArray(), }).ToList(),
+		};
+		await ((IReplayProjection)client.StoreContext).ApplyAsync(broken);
+		await Assert.That(await DescribeAsync(client)).IsEqualTo(before).Because("a snapshot that does not decode in full removes nothing");
+
+		var compaction = client.Host.Services.GetRequiredService<IEventLog>() as IEventLogCompaction;
+		compaction!.OfferCut(streamId, broken.SequenceId);
+		await Assert.That(await compaction.CompactFoldedAsync(streamId, Guid.CreateVersion7())).IsFalse().Because("its cut was withdrawn");
+	}
+
+	/// <summary>
+	/// Writes from both sides interleaved, then only the master's: the persisted cursor follows the send loop once nothing of the client's
+	/// awaits the master, so the log is compacted, rather than stalling behind a peer's event stepped over while an own one awaited its ack.
+	/// </summary>
+	[Test]
+	public async Task A_log_written_from_both_sides_compacts_once_quiet()
+	{
+		var streamId = Guid.NewGuid();
+		var master = await StartMasterAsync(streamId, false);
+		var ids = await BuildSceneAsync(master, SceneNodes);
+		var log = new TruncatableLog();
+		var state = new RecordingStateStore();
+		var client = await StartClientAsync(master, streamId, compactAfter: 200, configure: builder =>
+		{
+			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
+			builder.Services.AddSingleton<IEventReplicationStateStore>(state);
+		});
+		await ExpectSameSceneAsync(client, master, "the client holds the master's scene");
+		var cold = log.First!.EventId;
+		var fromMaster = Task.Run(async () =>
+		{
+			for (var i = 0; i < 60; i++)
+			{
+				await RunOnMasterAsync(master, store => RenameAsync(store, ids[i % 10], $"master {i}"));
+				await Task.Delay(1);
+			}
+		});
+		for (var i = 0; i < 40; i++)
+		{
+			await RenameAsync(client.StoreContext, ids[20 + i % 10], $"client {i}");
+			await Task.Delay(1);
+		}
+		await fromMaster;
+		for (var i = 0; i < 250; i++)
+		{
+			await RunOnMasterAsync(master, store => RenameAsync(store, ids[i % 10], $"quiet {i}"));
+		}
+		await WaitUntilAsync(() => Task.FromResult(log.First is StreamSnapshotEvent compacted && compacted.EventId != cold), () => $"the log is compacted once quiet: {DescribeLog(log, cold)}, {Replication(client).SnapshotsCompacted} compactions");
+		await ExpectSameSceneAsync(client, master, "the compacted client holds the master's scene");
+	}
+
+	/// <summary>
+	/// An own write stored after a compaction snapshot and before the projection folded it: the fold rebuilds what differs from the
+	/// snapshot, which was cut before the write, and the write, applied when submitted, is applied again rather than stepped over.
+	/// </summary>
+	[Test]
+	public async Task An_own_write_after_a_stored_snapshot_stands_once_the_snapshot_is_folded()
+	{
+		var streamId = Guid.NewGuid();
+		var master = await StartMasterAsync(streamId, false);
+		var ids = await BuildSceneAsync(master, SceneNodes);
+		var log = new TruncatableLog();
+		var client = await StartClientAsync(master, streamId, compactAfter: 0, configure: builder => builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log));
+		await ExpectSameSceneAsync(client, master, "the client holds the master's scene");
+		var cold = (StreamSnapshotEvent)log.First!;
+		var stale = new StreamSnapshotEvent
+		{
+			EventId = Guid.CreateVersion7(),
+			CommandId = Guid.CreateVersion7(),
+			StreamId = streamId,
+			Header = cold.Header,
+			Chunks = cold.Chunks,
+		};
+		await client.Host.Services.GetRequiredService<IEventLog>().AppendAsync(stale); // stored, not folded yet
+		await RenameAsync(client.StoreContext, ids[3], "written after the snapshot");
+		await Assert.That(ReadNodes(client.StoreContext).Single(x => x.Id == ids[3]).Node.Name).IsEqualTo("written after the snapshot");
+	}
+
+	/// <summary>A tab's host over the browser's one log: its own event storage over its own connection to the shared store.</summary>
+	void ShareLog(IHostApplicationBuilder builder, SharedBrowserLogTests.SharedTailStore store)
+	{
+		var tab = store.OpenTab();
+		builder.Services.Replace(ServiceDescriptor.Singleton<IAppendStorage<Event, (Guid Stream, Guid Sequence)>>(sp => new Synqra.AppendStorage.BlobStorage.BlobEventStorage(tab, sp.GetRequiredService<ISbxSerializerFactory>())));
+	}
+
+	/// <summary>Holds the master's next snapshot after its first record, until released: a compaction snapshot being cut.</summary>
+	sealed class SnapshotStall
+	{
+		readonly TaskCompletionSource _stalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+		readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+		volatile bool _armed;
+
+		public Task Stalled => _stalled.Task;
+
+		public void Arm() => _armed = true;
+
+		public void Release()
+		{
+			_armed = false;
+			_released.TrySetResult();
+		}
+
+		public IStreamSnapshotSource Wrap(IStreamSnapshotSource inner) => new Source(inner, this);
+
+		async IAsyncEnumerable<SnapshotRecord> HoldAsync(IAsyncEnumerable<SnapshotRecord> records)
+		{
+			var sent = 0;
+			await foreach (var record in records)
+			{
+				if (++sent == 2)
+				{
+					_stalled.TrySetResult();
+					await _released.Task;
+				}
+				yield return record;
+			}
+		}
+
+		sealed class Source(IStreamSnapshotSource inner, SnapshotStall stall) : IStreamSnapshotSource
+		{
+			public async Task<SnapshotCut?> CutAsync(Guid streamId, CancellationToken cancellationToken = default)
+				=> await inner.CutAsync(streamId, cancellationToken) is { } cut
+					? new SnapshotCut(cut.Watermark, stall._armed ? stall.HoldAsync(cut.Records) : cut.Records, cut.DisposeAsync)
+					: null
+					;
+		}
+	}
+
 	// ---------------------------------------------------------------- nodes
 
 	async Task<SynqraTestNode> StartMasterAsync(Guid streamId, bool mongo, Action<IHostApplicationBuilder>? configure = null)

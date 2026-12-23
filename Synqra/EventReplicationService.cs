@@ -1148,8 +1148,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	/// <summary>
 	/// A compaction's snapshot is stored at the log's tail only when it holds everything before it: what the log held when it was asked
-	/// (the send loop had passed it all, nothing of its own unanswered) and, after that, only what the master sent from before the cut
-	/// (it holds this socket's pushes while it cuts). An own write, another tab's record or an event from after the cut means the snapshot
+	/// (the send loop had passed it all, nothing of its own unanswered) and, after that, only what the master sent from before the cut: it
+	/// holds this socket's pushes while it cuts, so what it sent before the snapshot was committed before it (an event read before the
+	/// request may be stored after it). An own write, another tab's record or an event from after the cut means the snapshot
 	/// lacks it: folded over it, it would undo it, so the snapshot is dropped and asked for again later. The check and the append are one
 	/// transaction, so another tab cannot slip a record in between.
 	/// </summary>
@@ -1159,12 +1160,14 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		var covered = true;
 		await foreach (var ev in _storage.ReadStreamAsync(StreamKey, _compactionTail, _cts.Token))
 		{
+			bool mastered;
 			Guid sent;
 			lock (_skipSet)
 			{
+				mastered = _heldByMaster.Contains(ev.EventId);
 				sent = _compactionArrivals.TryGetValue(ev.EventId, out var sequence) ? sequence : default;
 			}
-			covered = covered && sent != default && sent.CompareBigEndian(snapshot.Header.Watermark) <= 0;
+			covered = covered && mastered && (sent == default || sent.CompareBigEndian(snapshot.Header.Watermark) <= 0);
 			tail = ev.SequenceId;
 		}
 		var stored = covered
