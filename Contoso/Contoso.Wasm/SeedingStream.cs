@@ -19,7 +19,6 @@ public sealed class SeedingStream
 		StreamId = Guid.TryParse(query["stream"], out var stream) ? stream : default;
 		Build = int.TryParse(query["build"], out var build) ? build : 2;
 		TracesStages = query["trace"] == "1";
-		KeepsState = query["keep"] == "1";
 	}
 
 	/// <summary>
@@ -31,9 +30,6 @@ public sealed class SeedingStream
 
 	/// <summary>Whether this load traces the stages of its start (<c>?trace=1</c>), for a test that reads the sequence.</summary>
 	public bool TracesStages { get; }
-
-	/// <summary>Whether this load keeps its replication state between loads (<c>?keep=1</c>), as Quotaly's browser does.</summary>
-	public bool KeepsState { get; }
 
 	public Guid StreamId { get; }
 
