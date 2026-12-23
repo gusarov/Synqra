@@ -43,6 +43,32 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		await Assert.That(remembered.Saved!.LastEventIdFromMe).IsEqualTo(default(Guid));
 	}
 
+	/// <summary>The state store refuses the last save (another tab wrote the record): the log is wiped already, so the resync goes on.</summary>
+	[Test]
+	public async Task A_force_resync_whose_last_save_is_refused_still_succeeds()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = new SynqraTestNode(streamId, builder => { }, masterHost: true);
+		await nodeMaster.Started;
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var nodeA = new SynqraTestNode(streamId, builder =>
+		{
+			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
+			builder.Services.AddSingleton<IEventReplicationStateStore>(remembered);
+		}) { Port = nodeMaster.Port };
+		await nodeA.Started;
+		await WaitForOnlineAsync(nodeA);
+		nodeA.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "before the resync" });
+		await WaitUntilAsync(() => Task.FromResult(remembered.Saved?.LastEventIdFromMe != default), "the write is acknowledged");
+		remembered.Refuses = true;
+
+		await nodeA.Host.Services.GetRequiredService<IEventReplicationService>().ClearLocalStorageAsync();
+
+		await Assert.That(log.Count).IsEqualTo(0);
+		await Assert.That(remembered.Refused).IsGreaterThan(0).Because("the last save was tried");
+	}
+
 	[Test]
 	public async Task Nothing_received_after_a_force_resync_is_stored()
 	{
@@ -134,10 +160,20 @@ internal class ForceResyncSyncronizationTests : BaseTest
 	{
 		public EventReplicationState? Saved { get; private set; }
 
+		/// <summary>Whether a save fails, as another tab's write of the same record makes it.</summary>
+		public bool Refuses { get; set; }
+
+		public int Refused { get; private set; }
+
 		public Task<EventReplicationState?> LoadAsync(Guid streamId, CancellationToken cancellationToken = default) => Task.FromResult(Saved is null ? null : Copy(Saved));
 
 		public Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
 		{
+			if (Refuses)
+			{
+				Refused++;
+				throw new InvalidOperationException("the key is taken");
+			}
 			Saved = Copy(state);
 			return Task.CompletedTask;
 		}

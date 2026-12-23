@@ -267,19 +267,28 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	async Task SaveStateAsync()
 	{
-		if (_stateStore is not null && !_ended)
+		if (!_ended)
+		{
+			await TrySaveStateAsync(_cts.Token);
+		}
+	}
+
+	async Task TrySaveStateAsync(CancellationToken cancellationToken)
+	{
+		if (_stateStore is not null)
 		{
 			try
 			{
-				await _stateStore.SaveAsync(StreamKey, _eventReplicationState, _cts.Token);
-			}
-			catch (OperationCanceledException)
-			{
-				throw;
+				await _stateStore.SaveAsync(StreamKey, _eventReplicationState, cancellationToken);
 			}
 			catch (Exception ex) // any store's failure: another tab's write of the same record refuses it, in IndexedDB a JSException
 			{
-				// Tolerable: the kept state is older than this one, which costs a resend at most; the next save tries again.
+				if (ex is OperationCanceledException && cancellationToken.IsCancellationRequested)
+				{
+					throw;
+				}
+				// Tolerable: the kept state is older than this one, which costs a resend at most; the next save tries again, and cursors
+				// kept over an emptied log are not resumed from (LoadStateAsync).
 				EmergencyLog.Default.LogWarning(ex, $"EventReplicationService: the replication state of stream {StreamKey} was not saved; the kept one is older.");
 			}
 		}
@@ -1534,10 +1543,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		_cts.Cancel();
 		Wake();
 		await WipeLocalAsync();
-		if (_stateStore is not null)
-		{
-			await _stateStore.SaveAsync(StreamKey, _eventReplicationState, CancellationToken.None); // the cursors of an empty log
-		}
+		await TrySaveStateAsync(CancellationToken.None); // the cursors of an empty log; refused, the resync still goes on: the log is wiped already
 	}
 
 	/// <summary>Empties the local log, the dedup and the cursors in memory; the caller decides whether the run goes on.</summary>
