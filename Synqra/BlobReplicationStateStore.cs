@@ -33,13 +33,27 @@ public sealed class BlobReplicationStateStore(IBlobStorage<(Guid Stream, Guid Se
 	// One write at a time: a write replaces the copy that is not current (delete, then add), so two at once would add one key twice.
 	readonly SemaphoreSlim _writes = new(1, 1);
 
+	// The newest state of each stream not yet written: saves that queue behind a write are written once, as the newest of them.
+	readonly Dictionary<Guid, byte[]> _pending = new();
+
 	public async Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
 	{
-		var bytes = JsonSerializer.SerializeToUtf8Bytes(state, EventReplicationStateJsonContext.Default.EventReplicationState); // as it stands now
+		lock (_pending)
+		{
+			_pending[streamId] = JsonSerializer.SerializeToUtf8Bytes(state, EventReplicationStateJsonContext.Default.EventReplicationState); // as it stands now
+		}
 		await _writes.WaitAsync(cancellationToken);
 		try
 		{
-			await storage.WriteMetadataAsync(ComposePath(streamId), bytes, cancellationToken);
+			byte[]? newest;
+			lock (_pending)
+			{
+				_pending.Remove(streamId, out newest);
+			}
+			if (newest is not null) // null: a write since this save took its state, or a newer one
+			{
+				await storage.WriteMetadataAsync(ComposePath(streamId), newest, cancellationToken);
+			}
 		}
 		finally
 		{
