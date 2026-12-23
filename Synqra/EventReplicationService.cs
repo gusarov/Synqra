@@ -1027,7 +1027,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					_eventReplicationState.ServerWatermark = snapshot.Header.Watermark;
 				}
 			}
-			break; // a snapshot is only ever the first record
+			break; // only a first record counts: a cold load's snapshot may follow writes made while it arrived, and then the kept state is the floor
 		}
 	}
 
@@ -1105,11 +1105,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		};
 		_snapshotHeader = null;
 		_snapshotChunks.Clear();
-		var compacting = _compactionRequest != default;
-		_compactionRequest = default;
-		if (compacting)
+		if (_compactionRequest != default)
 		{
 			await StoreCompactionAsync(snapshot);
+			_compactionRequest = default; // only once handled: a store that throws leaves it pending, and the reset stops compaction for the run
 		}
 		else
 		{
@@ -1242,7 +1241,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// Log compaction, on the send loop (it alone knows how far the log has been offered): a caught-up client that has passed its whole
 	/// log with nothing of its own in flight, whose log holds <see cref="EventReplicationConfig.CompactAfter"/> records past its snapshot,
 	/// asks for the stream's state as of now (<see cref="StoreCompactionAsync"/>); once the loop has passed the snapshot, the records before
-	/// it are offered to the projection keeper, which drops them once its projection has folded past it. Only where the cold path would
+	/// it are offered to the projection keeper, which drops them once its projection has folded past it. Only on a log that holds a snapshot
+	/// (the projection folds the next one as a compaction's), only where the cold path would
 	/// load a snapshot, and never again in a run whose compaction lost its connection.
 	/// </summary>
 	async Task CompactAsync(System.Net.WebSockets.WebSocket wsConnection)
@@ -1272,6 +1272,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				&& _foldsSnapshots
 				&& !_snapshotRefused
 				&& StreamKey != default
+				&& _snapshotWatermarks.ContainsKey(StreamKey) // a snapshot in the log: the projection folds the next one as a compaction's
 				&& _lastSentSequence != default
 				&& _storage is IEventLogCompaction { CanCompact: true, }
 				&& !await HoldsAfterAsync(_lastSentSequence)

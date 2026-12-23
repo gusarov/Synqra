@@ -17,7 +17,7 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
 - [x] **Client log compaction.** Done, off by default (`EventReplicationConfig.CompactAfter` 0): past it a caught-up client asks
   the master for a snapshot of now (`SnapshotRequest`), stores it at its log's tail only if nothing else landed there meanwhile
   (`ITailAppendStorage`), folds it (rebuilding what differs, re-applying its own later writes) and drops the records before it
-  (`ITruncatableAppendStorage`; IndexedDB and in-memory logs; JSON-lines is never compacted). A snapshot that does not decode
+  (`ITruncatableAppendStorage` and `ITailAppendStorage`: IndexedDB logs only; a log that starts with no snapshot is never compacted). A snapshot that does not decode
   changes nothing and keeps the log. Open: the tags of dropped records go with them, so the de-duplication of an event older than
   the snapshot rests on the snapshot's watermark; `SnapshotRequest.RequestId` is not echoed (the master answers a connection's
   requests in order).
