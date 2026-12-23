@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk.BlazorWebAssembly">
+
+  <!-- The browser side of the package consumer: the IndexedDB event log a WASM client runs, built from packages only. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <SynqraVersion Condition="'$(SynqraVersion)' == ''">0.2.3-Preview.0</SynqraVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\PackageConsumer\ConsumerNote.cs" Link="ConsumerNote.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Synqra" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.Model" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.BinarySerializer" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.Projection.InMemory" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.AppendStorage.BlobStorage.IndexedDb" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.CodeGeneration" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.BinarySerializer.SourceGenerator" Version="$(SynqraVersion)" />
+    <PackageReference Include="Microsoft.AspNetCore.Components.WebAssembly" Version="10.0.16" />
+  </ItemGroup>
+
+</Project>

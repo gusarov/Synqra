@@ -217,6 +217,12 @@ long branch into its own well-named method rather than flattening it with guard 
   (`dotnet run --project Contoso/Contoso.WebHost --launch-profile http`) and `dotnet test Contoso/Contoso.Playwright --filter Category=Seeding`.
   Everything else there stays `[Explicit]`.
 
+- **Package consumer:** `PackageConsumer/` is an app that uses Synqra through its NuGet packages only, isolated from this
+  repo's build props; the Dockerfile's `consumer` stage runs it against the `pack` output. Locally:
+  `dotnet pack -c Release -o <folder>` (build `Synqra.CodeGeneration` first), then `sh PackageConsumer/check.sh <folder>`.
+  It builds without the shared compiler: a compiler server that loaded Synqra from an in-repo build hides a generator
+  package that misses its dependencies.
+
 ## Stream seeding (owner rule)
 
 A client seeds a stream only when it can **prove** the stream is new: it created that stream itself (offline included), or

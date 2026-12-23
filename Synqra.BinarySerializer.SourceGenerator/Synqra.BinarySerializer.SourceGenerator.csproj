@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
     <IsRoslynComponent>true</IsRoslynComponent>
     <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking> <!-- an analyzer: nothing of it reaches a consumer's lib -->
     <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
     <OutputItemType>Analyzer</OutputItemType>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
