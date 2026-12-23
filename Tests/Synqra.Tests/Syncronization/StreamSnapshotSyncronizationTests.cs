@@ -487,7 +487,7 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 
 		var compaction = client.Host.Services.GetRequiredService<IEventLog>() as IEventLogCompaction;
 		compaction!.OfferCut(streamId, broken.SequenceId);
-		await Assert.That(await compaction.CompactFoldedAsync(streamId, Guid.CreateVersion7())).IsFalse().Because("its cut was withdrawn");
+		await Assert.That(await compaction.CompactFoldedAsync(streamId, Guid.CreateVersion7(DateTimeOffset.UtcNow.AddSeconds(1)))).IsFalse().Because("its cut was withdrawn"); // folded well past it
 	}
 
 	/// <summary>
