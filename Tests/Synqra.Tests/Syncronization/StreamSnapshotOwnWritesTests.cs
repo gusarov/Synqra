@@ -95,7 +95,7 @@ internal partial class StreamSnapshotSyncronizationTests
 		await ExpectKeptByBothTabsAndAReloadAsync(first, slow, master, browser, "peer node", "peer rename");
 	}
 
-	/// <summary>A node with its position and its link, and a rename, disappear when a snapshot cut before them is stored after them, and stay gone after a reload.</summary>
+	/// <summary>A new node with its position and link disappears, and existing nodes lose their rename, move, new label and new link, when a snapshot cut before them is stored after them; all stay gone after a reload.</summary>
 	[Test]
 	[Category(KeepsOwnWrites)]
 	public async Task Own_node_facet_link_and_rename_survive_a_later_snapshot_that_lacks_them()
@@ -113,14 +113,18 @@ internal partial class StreamSnapshotSyncronizationTests
 		await AddAsync(page.StoreContext, id, page.StoreContext.IdProvider.CreateComponentId(), new SnapshotScenePosition { X = 7, Y = 8, });
 		await AddEdgeAsync(page.StoreContext, id, ids[6], 2);
 		await RenameAsync(page.StoreContext, ids[7], "own rename");
+		await MoveAsync(page, ids[8], 77);
+		await AddAsync(page.StoreContext, ids[9], page.StoreContext.IdProvider.CreateComponentId(), new SnapshotSceneTag { Label = "own label", });
+		await AddEdgeAsync(page.StoreContext, ids[10], ids[20], 99);
+		string[] writes = [$"{id} own node 1 @7,8 [] -> [{ids[6]}:2]", "own rename", $"{ids[8]} node 8 80 @77,-8 [", "own label", $"{ids[20]}:99"];
 		await ExpectSameSceneAsync(master, page, "the master has the own writes");
 		await page.Host.Services.GetRequiredService<IEventLog>().AppendAsync(older);
 
 		using var losses = Assert.Multiple(); // the live loss and the one after a reload, both named
-		await ExpectKeptAsync(page, master, "live", $"{id} own node 1 @7,8 [] -> [{ids[6]}:2]", "own rename");
+		await ExpectKeptAsync(page, master, "live", writes);
 		await EndTabAsync(page);
 		var next = await StartTabAsync(master, streamId, browser);
-		await ExpectKeptAsync(next, master, "after a reload", $"{id} own node 1 @7,8 [] -> [{ids[6]}:2]", "own rename");
+		await ExpectKeptAsync(next, master, "after a reload", writes);
 	}
 
 	/// <summary>Force Resync in one tab: what the user writes in the other tab meanwhile disappears from it while they look at it.</summary>
@@ -150,6 +154,7 @@ internal partial class StreamSnapshotSyncronizationTests
 		hold.Release();
 		await WaitForSnapshotsAsync(reloaded, 1);
 
+		// Only this tab: the resynced one loses the rename without compaction too, its log holds it before the only snapshot (TODO.md, "Client log compaction").
 		await ExpectKeptAsync(other, master, "live, in the tab that was not resynced", "own node", "own rename");
 	}
 
@@ -177,6 +182,38 @@ internal partial class StreamSnapshotSyncronizationTests
 		await EndTabAsync(page);
 		var next = await StartTabAsync(master, streamId, browser);
 		await ExpectKeptAsync(next, master, "after a reload", "own node", "own rename");
+	}
+
+	/// <summary>One damaged chunk among good ones in a stored snapshot takes away the nodes, or the labels and links, it held, and the user's own writes; they stay gone after a reload.</summary>
+	[Test]
+	[Category(KeepsOwnWrites)]
+	[Arguments(true)]
+	[Arguments(false)]
+	public async Task A_later_snapshot_with_one_bad_chunk_among_good_ones_takes_nothing_away(bool nodesInBadChunk)
+	{
+		var streamId = Guid.NewGuid();
+		var master = await StartMasterAsync(streamId, mongo: false);
+		var ids = await BuildSceneAsync(master, SceneNodes);
+		var browser = new Browser();
+		var page = await StartTabAsync(master, streamId, browser);
+		await ExpectSameSceneAsync(page, master, "the page holds the master's scene");
+		var damaged = SplitSnapshot(page, await FindSnapshotAsync(page), budget: 256);
+		var bad = nodesInBadChunk ? damaged.Chunks[1] : damaged.Chunks[^2]; // the nodes come first, then what hangs on them
+		bad.Payload = bad.Payload.ToArray().Take(5).ToArray();
+
+		var id = page.StoreContext.IdProvider.CreateComponentId();
+		await AddAsync(page.StoreContext, id, id, new SnapshotSceneNode { Name = "own node", Size = 1, });
+		await RenameAsync(page.StoreContext, ids[3], "own rename");
+		await MoveAsync(page, ids[8], 77);
+		string[] writes = ["own node", "own rename", $"{ids[8]} node 8 80 @77,-8 ["];
+		await ExpectSameSceneAsync(master, page, "the master has the own writes");
+		await page.Host.Services.GetRequiredService<IEventLog>().AppendAsync(damaged);
+
+		using var losses = Assert.Multiple(); // the live loss and the one after a reload, both named
+		await ExpectKeptAsync(page, master, "live", writes);
+		await EndTabAsync(page);
+		var next = await StartTabAsync(master, streamId, browser);
+		await ExpectKeptAsync(next, master, "after a reload", writes);
 	}
 
 	// ---------------------------------------------------------------- tabs over one browser's log
@@ -289,6 +326,42 @@ internal partial class StreamSnapshotSyncronizationTests
 			Header = snapshot.Header,
 			Chunks = snapshot.Chunks.Select(chunk => new SnapshotChunk { SnapshotId = chunk.SnapshotId, Index = chunk.Index, Count = chunk.Count, Payload = copyPayload(chunk), }).ToList(),
 		};
+
+	/// <summary>The same records under ids of its own, in chunks of <paramref name="budget"/> bytes: the scene fits in one chunk as the master sends it.</summary>
+	StreamSnapshotEvent SplitSnapshot(SynqraTestNode tab, StreamSnapshotEvent snapshot, int budget)
+	{
+		var schema = new SnapshotSchema(tab.Host.Services.GetRequiredService<ISbxSerializerFactory>());
+		var reader = new SnapshotChunkReader(schema.CreateReader(snapshot.Header));
+		var serializer = schema.CreateWriter();
+		var snapshotId = Guid.CreateVersion7();
+		var writer = new SnapshotChunkWriter(serializer, snapshotId, budget);
+		var chunks = new List<SnapshotChunk>();
+		foreach (var record in snapshot.Chunks.SelectMany(reader.Read))
+		{
+			if (writer.Write(record) is { } chunk)
+			{
+				chunks.Add(chunk);
+			}
+		}
+		if (writer.Complete() is { } last)
+		{
+			chunks.Add(last);
+		}
+		return new()
+		{
+			EventId = Guid.CreateVersion7(),
+			CommandId = Guid.CreateVersion7(),
+			StreamId = snapshot.StreamId,
+			Header = schema.DescribeSnapshot(serializer, snapshot.StreamId, snapshotId, snapshot.Header.Watermark, writer.RecordCount),
+			Chunks = chunks,
+		};
+	}
+
+	Task MoveAsync(SynqraTestNode tab, Guid id, double x)
+	{
+		var position = ((IComponentContainer)ReadNodes(tab.StoreContext).Single(node => node.Id == id).Node).Components.OfType<SnapshotScenePosition>().Single();
+		return ChangeAsync<SnapshotScenePosition>(tab.StoreContext, id, ((IIdentifiable<Guid>)position).Id, nameof(SnapshotScenePosition.X), x);
+	}
 
 	/// <summary>Holds back one snapshot, the next one cut after <see cref="Arm"/>, after its first record; later ones pass.</summary>
 	sealed class SnapshotHold
