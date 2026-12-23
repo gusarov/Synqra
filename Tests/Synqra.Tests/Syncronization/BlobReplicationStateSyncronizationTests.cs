@@ -6,6 +6,7 @@ using Synqra.AppendStorage;
 using Synqra.AppendStorage.BlobStorage;
 using Synqra.BinarySerializer;
 using Synqra.BlobStorage;
+using Synqra.Replication.BlobStorage;
 using Synqra.Tests.SampleModels.Syncronization;
 using Synqra.Tests.Simulator;
 using Synqra.Tests.TestHelpers;
@@ -50,16 +51,71 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 		await Assert.That(Replication(next).FramesReceived).IsEqualTo(delta).Because("it resumes from the kept watermark, not from the start");
 	}
 
-	[Test]
-	public async Task A_state_written_by_a_newer_build_is_read()
+	// The record as every build of version 1 lays it out: the version, then four big-endian Guids. Written out, so a change of it fails here.
+	const string KnownRecord = "01"
+		+ "11111111222233334444555555555555"
+		+ "aaaaaaaabbbbccccddddeeeeeeeeeeee"
+		+ "01020304050607080910111213141516"
+		+ "f0e0d0c0b0a090807060504030201000"
+		;
+
+	EventReplicationState CreateKnownState() => new()
 	{
-		var store = new SharedBrowserLogTests.SharedTailStore();
-		var tab = store.OpenTab();
+		MyNodeId = Guid.Parse("11111111-2222-3333-4444-555555555555"),
+		LastEventIdFromMe = Guid.Parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+		LastSequenceFromMe = Guid.Parse("01020304-0506-0708-0910-111213141516"),
+		ServerWatermark = Guid.Parse("f0e0d0c0-b0a0-9080-7060-504030201000"),
+	};
+
+	async Task ExpectKnownStateAsync(EventReplicationState? state)
+	{
+		var known = CreateKnownState();
+		await Assert.That(state).IsNotNull();
+		await Assert.That(state!.MyNodeId).IsEqualTo(known.MyNodeId);
+		await Assert.That(state.LastEventIdFromMe).IsEqualTo(known.LastEventIdFromMe);
+		await Assert.That(state.LastSequenceFromMe).IsEqualTo(known.LastSequenceFromMe);
+		await Assert.That(state.ServerWatermark).IsEqualTo(known.ServerWatermark);
+	}
+
+	/// <summary>A newer build adds its fields at the end: this one reads those it knows and ignores the rest.</summary>
+	[Test]
+	[Arguments("")]
+	[Arguments("2a")]
+	[Arguments("99999999999999999999999999999999ff")]
+	public async Task A_state_written_by_a_newer_build_is_read(string addedByANewerBuild)
+	{
+		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
 		var streamId = Guid.NewGuid();
-		var watermark = Guid.CreateVersion7();
-		await tab.WriteMetadataAsync($".replication/{streamId:N}", System.Text.Encoding.UTF8.GetBytes($$"""{"MyNodeId":"{{Guid.NewGuid()}}","ServerWatermark":"{{watermark}}","AddedByANewerBuild":42}"""));
-		var state = await new BlobReplicationStateStore(tab).LoadAsync(streamId);
-		await Assert.That(state?.ServerWatermark).IsEqualTo(watermark);
+		await tab.WriteMetadataAsync($".replication/{streamId:N}", Convert.FromHexString(KnownRecord + addedByANewerBuild));
+		await ExpectKnownStateAsync(await new BlobReplicationStateStore(tab).LoadAsync(streamId));
+	}
+
+	/// <summary>The other way: what this build writes is exactly the 65 bytes a newer one reads, its own later fields missing.</summary>
+	[Test]
+	public async Task A_state_is_written_as_a_newer_build_reads_it()
+	{
+		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
+		var streamId = Guid.NewGuid();
+		await new BlobReplicationStateStore(tab).SaveAsync(streamId, CreateKnownState());
+		var stored = await tab.ReadMetadataAsync($".replication/{streamId:N}");
+		await Assert.That(Convert.ToHexString(stored!).ToLowerInvariant()).IsEqualTo(KnownRecord);
+	}
+
+	/// <summary>An empty or short record, or one of another version, is no state: the run resumes without it, and the next save replaces it.</summary>
+	[Test]
+	[Arguments("")]
+	[Arguments("01")]
+	[Arguments("01111111112222333344445555555555")]
+	[Arguments("02" + "11111111222233334444555555555555" + "aaaaaaaabbbbccccddddeeeeeeeeeeee" + "01020304050607080910111213141516" + "f0e0d0c0b0a090807060504030201000")]
+	public async Task A_state_that_cannot_be_read_is_left_out(string record)
+	{
+		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
+		var streamId = Guid.NewGuid();
+		await tab.WriteMetadataAsync($".replication/{streamId:N}", Convert.FromHexString(record));
+		var states = new BlobReplicationStateStore(tab);
+		await Assert.That(await states.LoadAsync(streamId)).IsNull();
+		await states.SaveAsync(streamId, CreateKnownState());
+		await ExpectKnownStateAsync(await states.LoadAsync(streamId));
 	}
 
 	/// <summary>Saves that queue behind a write are written once, as the newest: what is read back is the last state saved.</summary>

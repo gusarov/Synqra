@@ -193,9 +193,12 @@ internal class SynqraTestNode
 	/// <summary>
 	/// Completes when the node's web host is listening. For the master node this is also
 	/// the moment <see cref="Port"/> carries the real OS-assigned port — await it before
-	/// constructing client nodes that target the master.
+	/// constructing client nodes that target the master. The first read starts the host, not the constructor:
+	/// a client started there raced the object initializer that sets its <see cref="HelloKind"/> and <see cref="Port"/>.
 	/// </summary>
-	public Task Started { get; private set; } = Task.CompletedTask;
+	public Task Started => _started.Value;
+
+	readonly Lazy<Task> _started = new(Task.CompletedTask);
 
 	SemaphoreSlim _semaphoreSlim = new(1, 1);
 	long _masterSeq = 0;
@@ -666,7 +669,7 @@ internal class SynqraTestNode
 			});
 		}
 
-		Started = StartHostAsync(app, masterHost, mongoMaster);
+		_started = new Lazy<Task>(() => StartHostAsync(app, masterHost, mongoMaster));
 #endif
 	}
 

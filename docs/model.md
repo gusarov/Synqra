@@ -674,7 +674,7 @@ gap is expected.
   (`IEventWatermarks.ReadWatermarkAsync`), so a process that has not written the stream since it started still hands out a
   real position. A client keeps the highest it saw (`EventReplicationState.ServerWatermark`, persisted through
   `IEventReplicationStateStore` after the frame's event is in its log; a browser keeps it as a metadata record of its log's
-  own storage, `BlobReplicationStateStore`), sends it in HELLO, and the backlog is each subscribed
+  own storage, `Synqra.Replication.BlobStorage`), sends it in HELLO, and the backlog is each subscribed
   stream strictly after it (a known id is never appended twice). An inbound event the log already holds (`IEventLookup`:
   a resend after a lost acknowledgement, offered to a process restarted since) is acknowledged, never applied again; one its
   projection refuses gets `EventRejected`, and the client moves its outbound cursor past it as on an acknowledgement; any other

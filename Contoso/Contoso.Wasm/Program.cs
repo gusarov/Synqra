@@ -5,6 +5,7 @@ using Contoso.Projection.InMemory;
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Synqra;
+using Synqra.Replication.BlobStorage;
 using Synqra.AppendStorage.BlobStorage.IndexedDb;
 using Synqra.BinarySerializer;
 using Synqra.Projection.InMemory;
