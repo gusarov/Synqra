@@ -672,8 +672,9 @@ gap is expected.
   connect (the tail on every frame let a run that ended mid-replay persist a position past events it never got, a hole no
   later connect filled: prod 2026-10-22). The endpoint seeds the watermark from the log's tail before a replay
   (`IEventWatermarks.ReadWatermarkAsync`), so a process that has not written the stream since it started still hands out a
-  real position. A client keeps the highest it saw (`EventReplicationState.ServerWatermark`, persisted by the host through
-  `IEventReplicationStateStore` after the frame's event is in its log), sends it in HELLO, and the backlog is each subscribed
+  real position. A client keeps the highest it saw (`EventReplicationState.ServerWatermark`, persisted through
+  `IEventReplicationStateStore` after the frame's event is in its log; a browser keeps it as a metadata record of its log's
+  own storage, `BlobReplicationStateStore`), sends it in HELLO, and the backlog is each subscribed
   stream strictly after it (a known id is never appended twice). An inbound event the log already holds (`IEventLookup`:
   a resend after a lost acknowledgement, offered to a process restarted since) is acknowledged, never applied again; one its
   projection refuses gets `EventRejected`, and the client moves its outbound cursor past it as on an acknowledgement; any other

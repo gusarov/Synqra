@@ -62,6 +62,25 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 		await Assert.That(state?.ServerWatermark).IsEqualTo(watermark);
 	}
 
+	/// <summary>Saves that queue behind a write are written once, as the newest: what is read back is the last state saved.</summary>
+	[Test]
+	public async Task Saves_made_at_once_leave_the_newest_state()
+	{
+		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
+		var states = new BlobReplicationStateStore(tab);
+		var streamId = Guid.NewGuid();
+		var marks = Enumerable.Range(0, 20).Select(_ => Guid.CreateVersion7()).ToList();
+		var state = new EventReplicationState();
+		var saves = new List<Task>();
+		foreach (var mark in marks)
+		{
+			state.ServerWatermark = mark;
+			saves.Add(states.SaveAsync(streamId, state));
+		}
+		await Task.WhenAll(saves);
+		await Assert.That((await states.LoadAsync(streamId))?.ServerWatermark).IsEqualTo(marks[^1]);
+	}
+
 	async Task<SynqraTestNode> StartClientAsync(SynqraTestNode master, Guid streamId, SharedBrowserLogTests.SharedTailStore.Tab tab)
 	{
 		var node = new SynqraTestNode(streamId, builder =>
