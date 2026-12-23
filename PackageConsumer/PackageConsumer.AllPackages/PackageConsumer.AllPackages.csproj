@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Build only: every package in the feed (see ../check.sh) restores and resolves together, including the ones no runnable consumer uses. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors> <!-- a new advisory is reported, not a red build with no code change -->
+    <SynqraVersion Condition="'$(SynqraVersion)' == ''">0.2.3-Preview.0</SynqraVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <_SynqraFeedPackage Include="$(MSBuildThisFileDirectory)../feed/*.nupkg" />
+    <PackageReference Include="@(_SynqraFeedPackage->'%(Filename)'->Replace('.$(SynqraVersion)', ''))" Version="$(SynqraVersion)" />
+  </ItemGroup>
+
+</Project>

@@ -222,6 +222,8 @@ long branch into its own well-named method rather than flattening it with guard 
   `dotnet pack -c Release -o <folder>` (build `Synqra.CodeGeneration` first), then `sh PackageConsumer/check.sh <folder>`.
   It builds without the shared compiler: a compiler server that loaded Synqra from an in-repo build hides a generator
   package that misses its dependencies.
+  `PackageConsumer.AllPackages` builds every package in the feed together, and the script checks that each generator
+  package carries its own dependencies: keep that DLL list in step with `SynqraGeneratorDependency`.
 
 ## Stream seeding (owner rule)
 
