@@ -120,9 +120,3 @@ public interface IClearableBlobStorage
 {
 	Task ClearAllAsync(CancellationToken cancellationToken = default);
 }
-
-/// <summary>A blob store that drops a partition's records before a key in one call, with their unique tags: log compaction.</summary>
-public interface IRangeDeletableBlobStorage<TKey>
-{
-	Task DeleteBeforeAsync(Guid partition, TKey before, CancellationToken cancellationToken = default);
-}

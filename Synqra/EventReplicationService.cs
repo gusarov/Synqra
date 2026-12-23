@@ -134,11 +134,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>Event frames this run wrote to the server: a client never echoes what the master sent it.</summary>
 	public long FramesSent { get; private set; }
 
-	/// <summary>Stream snapshots this run received and stored in the local log to load the stream's state (plans/snapshot.md); a compaction's are <see cref="SnapshotsCompacted"/>.</summary>
+	/// <summary>Stream snapshots this run received and stored in the local log (plans/snapshot.md).</summary>
 	public long SnapshotsLoaded { get; private set; }
-
-	/// <summary>Snapshots of now this run asked for to compact its local log (plans/snapshot.md §6).</summary>
-	public long SnapshotsCompacted { get; private set; }
 
 	// The snapshot being received on this connection: its header, then its chunks, until its end.
 	SnapshotBegin? _snapshotHeader;
@@ -165,13 +162,6 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	// The local log position of each own event awaiting its verdict: an answer moves the persisted cursor there. Under _skipSet.
 	readonly Dictionary<Guid, Guid> _awaitingAt = new Dictionary<Guid, Guid>();
-
-	// Log compaction (plans/snapshot.md §6): the request in flight on this connection, the own frames sent before it, the snapshot that
-	// answered it until the send loop drops the records before it, and the log's size (its ids) as of the last compaction.
-	Guid _compactionRequest;
-	long _compactionSentFrames;
-	StreamSnapshotEvent? _compactionSnapshot;
-	int _compactedAtRecords;
 
 	/// <inheritdoc />
 	public event Action<EventVerdict>? EventSettled;
@@ -421,8 +411,6 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			Volatile.Write(ref _probeSince, 0);
 			_probeToSend = false;
 			_snapshotHeader = null; // a snapshot cut short with its connection is asked for again by the next one
-			_compactionRequest = default; // a compaction cut short is asked for again once this connection is caught up
-			_compactionSnapshot = null;
 			_snapshotChunks.Clear();
 			// Whether the master's version lets this run go on: nothing but the HELLO is sent before it is known.
 			var versionChecked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -518,11 +506,6 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							_snapshotHeader = null;
 							_snapshotChunks.Clear();
 							_awaitingSnapshot = false;
-							if (_compactionRequest != default)
-							{
-								_compactionRequest = default;
-								ResetCompactionCount(); // asked again only once as many records more have come
-							}
 							EmergencyLog.Default.Stage($"replication: snapshot of {declined.StreamId} declined ({declined.Reason}); the backlog follows");
 							break;
 						case EventRejected rejected:
@@ -806,7 +789,6 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 						Wake();
 					}
 					await SaveStateAsync();
-					await CompactAsync(wsConnection);
 					if (EmergencyLog.Default.IsEnabled(LogLevel.Information)) // the message is built per call; off, nothing is
 					{
 						EmergencyLog.Default.LogInformation($"{GetHashCode():X4} >>> </LOOP>");
@@ -1096,16 +1078,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		_snapshotWatermarks[header.StreamId] = end.Watermark;
 		_awaitingSnapshot = false;
 		_snapshotsCutShort = 0; // a snapshot came in: the cuts before it were no pattern
-		if (_compactionRequest != default)
-		{
-			_compactionRequest = default;
-			_compactionSnapshot = snapshot; // the send loop offers the records before it once it has passed them
-			SnapshotsCompacted++;
-		}
-		else
-		{
-			SnapshotsLoaded++;
-		}
+		SnapshotsLoaded++;
 		EmergencyLog.Default.Stage($"replication: snapshot {end.SnapshotId} stored, {end.RecordCount} records in {end.ChunkCount} chunks; the backlog after {end.Watermark} follows");
 		EventsReceived?.Invoke(); // the owner folds it in through the keeper
 		Wake();
@@ -1123,7 +1096,6 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			_isCaughtUp = true;
 			EmergencyLog.Default.Stage($"replication: caught up after {ConnectionFrames} frames");
 			StatusChanged?.Invoke();
-			Wake(); // a log grown past its snapshot is compacted now that the backlog is in
 		}
 	}
 
@@ -1143,79 +1115,6 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			// Any listener's code may throw; the reader serves every other event, so a listener's failure is logged and stops here.
 			EmergencyLog.Default.LogError(ex, $"EventReplicationService: a listener failed on the verdict for event {eventId}; replication goes on.");
-		}
-	}
-
-	/// <summary>
-	/// Log compaction, on the send loop (it alone knows how far the log has been offered): a caught-up client with nothing of its own in
-	/// flight whose log holds <see cref="EventReplicationConfig.CompactAfter"/> records past its snapshot asks for the stream's state as
-	/// of now; the snapshot that answers is kept at the log's tail, and once the loop has passed everything before it, those records are
-	/// offered to the projection keeper, which drops them once its projection has folded past the snapshot.
-	/// </summary>
-	async Task CompactAsync(System.Net.WebSockets.WebSocket wsConnection)
-	{
-		if (_compactionSnapshot is { } stored)
-		{
-			OfferCut(stored);
-		}
-		else
-		{
-			bool idle;
-			int records;
-			lock (_skipSet)
-			{
-				idle = _awaitingVerdict.Count == 0;
-				records = _skipList.Count - _compactedAtRecords;
-			}
-			if (true
-				&& _compactionRequest == default
-				&& _config.CompactAfter > 0
-				&& records >= _config.CompactAfter
-				&& idle
-				&& _isCaughtUp
-				&& !_ended
-				&& StreamKey != default
-				&& _storage is IEventLogCompaction { CanCompact: true, }
-				)
-			{
-				_compactionRequest = Guid.CreateVersion7();
-				_compactionSentFrames = FramesSent;
-				EmergencyLog.Default.Stage($"replication: {records} records past the log's snapshot; asking for the stream's state to compact it");
-				await wsConnection.SendOperationAsync(_networkSerializationService, new SnapshotRequest { RequestId = _compactionRequest, StreamId = StreamKey, }, _cts.Token);
-			}
-		}
-	}
-
-	/// <summary>
-	/// Offers the records before the compaction's snapshot for dropping once the send loop has passed them all with nothing of its own
-	/// unanswered: every own event before it reached the master before the cut, so the snapshot holds it. The projection keeper drops
-	/// them once its projection has folded past the snapshot. An own event sent after the request may have landed after the cut: then
-	/// the snapshot stays beside the log, and the next round compacts.
-	/// </summary>
-	void OfferCut(StreamSnapshotEvent stored)
-	{
-		var passed = _eventReplicationState.LastSequenceFromMe.CompareBigEndian(stored.SequenceId) >= 0;
-		if (FramesSent != _compactionSentFrames)
-		{
-			_compactionSnapshot = null;
-			ResetCompactionCount();
-			EmergencyLog.Default.Stage($"replication: snapshot {stored.EventId} kept beside the log: own events went out while it was cut");
-		}
-		else if (passed && !_ended && _storage is IEventLogCompaction compaction)
-		{
-			_compactionSnapshot = null;
-			compaction.OfferCut(stored.StreamId, stored.SequenceId);
-			ResetCompactionCount();
-			EmergencyLog.Default.Stage($"replication: the records before snapshot {stored.EventId} ({stored.Header.EntityCount} records at {stored.Header.Watermark}) are offered for compaction");
-			EventsReceived?.Invoke(); // the owner folds the snapshot in, and the keeper then drops what is before it
-		}
-	}
-
-	void ResetCompactionCount()
-	{
-		lock (_skipSet)
-		{
-			_compactedAtRecords = _skipList.Count;
 		}
 	}
 

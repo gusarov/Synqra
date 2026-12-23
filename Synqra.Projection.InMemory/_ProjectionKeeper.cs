@@ -133,11 +133,6 @@ public sealed class ProjectionKeeper : IProjectionKeeper
 		if (_log is not null)
 		{
 			await projection.CatchUpAsync(cursor => _log.ReadStreamAsync(projection.StreamId, cursor, cancellationToken), isReplay, cancellationToken);
-			// the projection has folded the log this far: a compaction's records before it can go (plans/snapshot.md §6)
-			if (_log is IEventLogCompaction compaction && await compaction.CompactFoldedAsync(projection.StreamId, projection.Cursor, cancellationToken))
-			{
-				EmergencyLog.Default.Stage($"keeper {projection.StreamId}: log compacted behind cursor {projection.Cursor}");
-			}
 		}
 	}
 }

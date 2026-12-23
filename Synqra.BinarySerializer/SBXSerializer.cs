@@ -264,7 +264,6 @@ public class SbxSerializer : ISbxSerializer
 		Map(-88, typeof(StreamSnapshotEvent));
 		Map(-89, typeof(CatchUpRequest));
 		Map(-90, typeof(CaughtUp));
-		Map(-91, typeof(SnapshotRequest));
 	}
 
 	SbxSerializer? _spanshotPrimitives;

@@ -14,140 +14,39 @@ public partial class InMemoryProjection
 	/// logged and stepped over by itself: the client is never sent the snapshot's state again, so one bad record must not cost it
 	/// the records after it.
 	/// </summary>
-	/// <remarks>
-	/// A snapshot folded into a projection that already holds state is a compaction's (plans/snapshot.md §6): the master's state as of
-	/// now. Every entity that differs from it (an entity, facet or link missing or with other data, or one only here) is rebuilt from it,
-	/// and the difference is logged once at Warning with the ids: a browser log that lost events (TODO.md, "Missing events in a browser
-	/// log") heals and says so, and events the compaction dropped before this fold read them are not lost.
-	/// </remarks>
 	public async Task VisitAsync(StreamSnapshotEvent ev, EventVisitorContext ctx)
 	{
 		var reader = new SnapshotChunkReader(new SnapshotSchema(_serializerFactory).CreateReader(ev.Header));
-		var records = new List<SnapshotRecord>();
+		var owners = new Dictionary<Guid, (TypeMetadata Type, Guid Version)>();
+		var applied = 0L;
 		var skipped = 0L;
 		foreach (var chunk in ev.Chunks.OrderBy(x => x.Index))
 		{
+			List<SnapshotRecord> records;
 			try
 			{
-				records.AddRange(reader.Read(chunk));
+				records = reader.Read(chunk);
 			}
 			catch (Exception ex)
 			{
 				EmergencyLog.Default.LogError(ex, $"InMemoryProjection: chunk {chunk.Index} of snapshot {ev.Header.SnapshotId} of stream {StreamId} does not decode; its {chunk.Count} records are stepped over.");
+				records = [];
 				skipped += chunk.Count;
 			}
-		}
-		var comparing = !_attachedObjectsById.IsEmpty;
-		var rebuilt = comparing ? await RemoveDifferingAsync(ev, records) : 0;
-		var owners = new Dictionary<Guid, (TypeMetadata Type, Guid Version)>();
-		var applied = 0L;
-		foreach (var record in records)
-		{
-			if (comparing && Holds(record))
+			foreach (var record in records)
 			{
-				if (record.IsRoot)
+				if (await TryApplyRecordAsync(ev, record, owners))
 				{
-					owners[record.ComponentId] = (TypeMetadataProvider.GetTypeMetadata(record.Data.GetType()), GetLastEventId(record.ComponentId)); // its missing facets hang on it
+					applied++;
+				}
+				else
+				{
+					skipped++;
 				}
 			}
-			else if (await TryApplyRecordAsync(ev, record, owners))
-			{
-				applied++;
-			}
-			else
-			{
-				skipped++;
-			}
 		}
-		EmergencyLog.Default.Stage($"projection {StreamId}: snapshot at {ev.Header.Watermark} applied, {applied} records, {owners.Count} entities, {skipped} stepped over{(comparing ? $", {rebuilt} entities rebuilt" : "")}");
+		EmergencyLog.Default.Stage($"projection {StreamId}: snapshot at {ev.Header.Watermark} applied, {applied} records, {owners.Count} entities, {skipped} stepped over");
 	}
-
-	// Whether this projection holds the record already: an entity, a link or a facet by its id.
-	bool Holds(SnapshotRecord record)
-		=> record.IsRoot ? _attachedObjectsById.ContainsKey(record.ComponentId)
-			: record.Data is Link ? _linksById.ContainsKey(record.ComponentId)
-			: _componentOwners.ContainsKey(record.ComponentId)
-			;
-
-	/// <summary>
-	/// Removes every entity that differs from the snapshot, so the records that follow add it again as the master holds it: one whose
-	/// data, facets or links differ, and one the master does not hold. An entity the snapshot holds and this projection lacks is simply
-	/// added by them. Returns how many entities differed, after logging them.
-	/// </summary>
-	async Task<int> RemoveDifferingAsync(StreamSnapshotEvent ev, List<SnapshotRecord> records)
-	{
-		var copier = new DataCopier(_serializerFactory.CreateSerializer());
-		var byEntity = records.ToLookup(record => record.Owner ?? record.ComponentId);
-		var differing = new List<Guid>();
-		var missing = 0;
-		foreach (var entity in byEntity)
-		{
-			if (!_attachedObjectsById.ContainsKey(entity.Key))
-			{
-				missing++;
-			}
-			else if (Differs(entity.Key, entity.ToList(), copier))
-			{
-				differing.Add(entity.Key);
-			}
-		}
-		var extra = _attachedObjectsById
-			.Where(x => x.Value.Target is not null and not Command && !byEntity.Contains(x.Key))
-			.Select(x => x.Key)
-			.ToList()
-			;
-		if (missing > 0 || differing.Count > 0 || extra.Count > 0)
-		{
-			EmergencyLog.Default.LogWarning($"InMemoryProjection: stream {StreamId} differed from the master's snapshot {ev.Header.SnapshotId} at {ev.Header.Watermark}: {missing} entities missing here, {differing.Count} that differ ({FormatIds(differing)}), {extra.Count} only here ({FormatIds(extra)}); they are rebuilt from the snapshot.");
-		}
-		foreach (var id in differing.Concat(extra))
-		{
-			if (TryGetModel(id, out var data) && data.Model is not null)
-			{
-				await VisitAsync(new ComponentDeletedEvent
-				{
-					EventId = ev.EventId,
-					CommandId = ev.CommandId,
-					StreamId = StreamId,
-					TargetId = id,
-					TargetTypeId = TypeMetadataProvider.GetTypeMetadata(data.Model.GetType()).TypeId,
-					CollectionId = TypeMetadataProvider.GetTypeMetadata(data.Model.GetType()).CollectionId,
-					ComponentTypeId = TypeMetadataProvider.GetTypeMetadata(data.Model.GetType()).TypeId,
-					ComponentId = id,
-				}, new EventVisitorContext { IsReplay = true, });
-			}
-		}
-		return missing + differing.Count + extra.Count;
-	}
-
-	string FormatIds(List<Guid> ids) => string.Join(", ", ids.Take(20)) + (ids.Count > 20 ? ", …" : "");
-
-	// An entity this projection holds differs from its snapshot records when any of them is missing here or holds other data, or when
-	// it owns a facet or a link the snapshot does not name.
-	bool Differs(Guid id, List<SnapshotRecord> records, DataCopier copier)
-	{
-		var differs = false;
-		var named = records.Select(record => record.ComponentId).ToHashSet();
-		foreach (var record in records)
-		{
-			var local = record.IsRoot ? ResolveObject(id)
-				: record.Data is Link ? (_linksById.TryGetValue(record.ComponentId, out var link) ? link : null)
-				: FindFacet(id, record.ComponentId);
-			differs = differs || local is null || !copier.Write(local).AsSpan().SequenceEqual(copier.Write(record.Data));
-		}
-		if (!differs && ResolveObject(id) is IComponentContainer container)
-		{
-			differs = container.Components.OfType<IIdentifiable<Guid>>().Any(facet => facet is not Link && !named.Contains(facet.Id))
-				|| _linksById.Values.Any(link => link.SourceId == id && !named.Contains(link.LinkId));
-		}
-		return differs;
-	}
-
-	object? FindFacet(Guid owner, Guid facetId)
-		=> ResolveObject(owner) is IComponentContainer container
-			? container.Components.OfType<IIdentifiable<Guid>>().FirstOrDefault(facet => facet.Id == facetId)
-			: null
-			;
 
 	/// <summary>One record of a snapshot, applied in place: not through AcceptAsync, since the records are not events of the log and only the snapshot moves the cursor.</summary>
 	async Task<bool> TryApplyRecordAsync(StreamSnapshotEvent ev, SnapshotRecord record, Dictionary<Guid, (TypeMetadata Type, Guid Version)> owners)
@@ -242,25 +141,6 @@ public partial class InMemoryProjection
 	sealed class DataCopier(ISbxSerializer serializer)
 	{
 		byte[] _buffer = new byte[16 * 1024];
-
-		/// <summary>The SBX bytes of a model: two models with the same bytes hold the same data.</summary>
-		public byte[] Write(object data)
-		{
-			byte[]? bytes = null;
-			while (bytes is null)
-			{
-				var written = 0;
-				if (TryWrite(data, ref written))
-				{
-					bytes = _buffer.AsSpan(0, written).ToArray();
-				}
-				else
-				{
-					_buffer = new byte[_buffer.Length * 2];
-				}
-			}
-			return bytes;
-		}
 
 		public object Copy(object data)
 		{
