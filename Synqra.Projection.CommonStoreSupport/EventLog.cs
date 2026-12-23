@@ -11,7 +11,7 @@ namespace Synqra;
 /// <see cref="ServerEventLog"/> keeps a client's proposal (commit order), <see cref="ClientEventLog"/> takes the next
 /// local stamp (arrival order). A stamp from another log is never kept: one log, one clock.
 /// </summary>
-public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage, ITruncatableAppendStorage<(Guid Stream, Guid Sequence)>, IEventLogCompaction
+public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage, ITruncatableAppendStorage<(Guid Stream, Guid Sequence)>, ITailAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventLogCompaction
 {
 	readonly IAppendStorage<Event, (Guid Stream, Guid Sequence)> _inner;
 	readonly EventSequencer _sequencer;
@@ -101,7 +101,11 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		RequireStream(item);
 		await SeedAsync(item.StreamId, cancellationToken);
 		Event[] batch = [item];
-		await AppendStampedAsync(item.StreamId, batch, [Stamp(item, _sequencer)], () => _inner.AppendAsync(item, cancellationToken));
+		await AppendStampedAsync(item.StreamId, batch, [Stamp(item, _sequencer)], async () =>
+		{
+			await _inner.AppendAsync(item, cancellationToken);
+			return true;
+		});
 	}
 
 	public async Task AppendBatchAsync(IEnumerable<Event> items, CancellationToken cancellationToken = default)
@@ -128,18 +132,38 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 			{
 				stamps[i] = Stamp(batch[i], _sequencer);
 			}
-			await AppendStampedAsync(streamId, batch, stamps, () => _inner.AppendBatchAsync(batch, cancellationToken));
+			await AppendStampedAsync(streamId, batch, stamps, async () =>
+			{
+				await _inner.AppendBatchAsync(batch, cancellationToken);
+				return true;
+			});
 		}
 	}
 
-	/// <summary>Runs the insert; its stamps are resolved whatever happens, committed only when it returned.</summary>
-	async Task AppendStampedAsync(Guid streamId, IReadOnlyList<Event> batch, Guid[] stamps, Func<Task> insert)
+	public bool CanAppendAtTail => _inner is ITailAppendStorage<Event, (Guid Stream, Guid Sequence)> { CanAppendAtTail: true, };
+
+	/// <summary>Stamped as <see cref="AppendAsync"/> stamps, stored only while <paramref name="expectedTail"/> is still the stream's last record.</summary>
+	public async Task<bool> AppendAtTailAsync(Event item, (Guid Stream, Guid Sequence) expectedTail, CancellationToken cancellationToken = default)
+	{
+		var tails = _inner as ITailAppendStorage<Event, (Guid Stream, Guid Sequence)> ?? throw new NotSupportedException($"{_inner.GetType().Name} cannot append at an expected tail.");
+		RequireStream(item);
+		await SeedAsync(item.StreamId, cancellationToken);
+		var appended = false;
+		await AppendStampedAsync(item.StreamId, [item], [Stamp(item, _sequencer)], async () =>
+		{
+			appended = await tails.AppendAtTailAsync(item, expectedTail, cancellationToken);
+			return appended;
+		});
+		return appended;
+	}
+
+	/// <summary>Runs the insert; its stamps are resolved whatever happens, committed only when it stored them.</summary>
+	async Task AppendStampedAsync(Guid streamId, IReadOnlyList<Event> batch, Guid[] stamps, Func<Task<bool>> insert)
 	{
 		var committed = false;
 		try
 		{
-			await insert();
-			committed = true;
+			committed = await insert();
 		}
 		finally
 		{
@@ -231,20 +255,35 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 
 	public bool CanTruncate => _inner is ITruncatableAppendStorage<(Guid Stream, Guid Sequence)> { CanTruncate: true, };
 
-	// The cut replication offered per stream, until the keeper has folded past it.
+	// The cut replication offered per stream, until the keeper has folded past it; and the snapshots a projection could not fold.
 	readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Guid> _cuts = new();
+	readonly System.Collections.Concurrent.ConcurrentDictionary<(Guid Stream, Guid Sequence), bool> _withdrawn = new();
 
-	public bool CanCompact => CanTruncate;
+	/// <summary>A log compacts when it drops records and stores a snapshot only while its tail is the one the snapshot was asked from.</summary>
+	public bool CanCompact => CanTruncate && CanAppendAtTail;
 
-	public void OfferCut(Guid streamId, Guid sequence) => _cuts[streamId] = sequence;
+	public void OfferCut(Guid streamId, Guid sequence)
+	{
+		if (!_withdrawn.ContainsKey((streamId, sequence)))
+		{
+			_cuts[streamId] = sequence;
+		}
+	}
 
+	public void WithdrawCut(Guid streamId, Guid sequence)
+	{
+		_withdrawn[(streamId, sequence)] = true;
+		_cuts.TryRemove(new KeyValuePair<Guid, Guid>(streamId, sequence));
+	}
+
+	/// <summary>The cut stays offered until its records are gone: a delete that fails is tried again by the next fold.</summary>
 	public async Task<bool> CompactFoldedAsync(Guid streamId, Guid foldedTo, CancellationToken cancellationToken = default)
 	{
 		var compacted = false;
-		if (_cuts.TryGetValue(streamId, out var cut) && foldedTo.CompareBigEndian(cut) >= 0 && _cuts.TryRemove(new KeyValuePair<Guid, Guid>(streamId, cut)))
+		if (_cuts.TryGetValue(streamId, out var cut) && foldedTo.CompareBigEndian(cut) >= 0)
 		{
 			await DeleteBeforeAsync((streamId, cut), cancellationToken);
-			compacted = true;
+			compacted = _cuts.TryRemove(new KeyValuePair<Guid, Guid>(streamId, cut));
 		}
 		return compacted;
 	}

@@ -166,12 +166,15 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	// The local log position of each own event awaiting its verdict: an answer moves the persisted cursor there. Under _skipSet.
 	readonly Dictionary<Guid, Guid> _awaitingAt = new Dictionary<Guid, Guid>();
 
-	// Log compaction (plans/snapshot.md §6): the request in flight on this connection, the own frames sent before it, the snapshot that
-	// answered it until the send loop drops the records before it, and the log's size (its ids) as of the last compaction.
+	// Log compaction (plans/snapshot.md §6): the request in flight on this connection, the log's last record when it was asked, what the
+	// master sent since (each event's sequence there, under _skipSet), the snapshot that answered it until the send loop drops the records
+	// before it, the log's size (its ids) as of the last compaction, and whether this run gave up on compacting.
 	Guid _compactionRequest;
-	long _compactionSentFrames;
+	Guid _compactionTail;
+	readonly Dictionary<Guid, Guid> _compactionArrivals = new Dictionary<Guid, Guid>();
 	StreamSnapshotEvent? _compactionSnapshot;
 	int _compactedAtRecords;
+	bool _compactionStopped;
 
 	/// <inheritdoc />
 	public event Action<EventVerdict>? EventSettled;
@@ -421,7 +424,13 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			Volatile.Write(ref _probeSince, 0);
 			_probeToSend = false;
 			_snapshotHeader = null; // a snapshot cut short with its connection is asked for again by the next one
-			_compactionRequest = default; // a compaction cut short is asked for again once this connection is caught up
+			if (_compactionRequest != default)
+			{
+				// A repeatable failure (a snapshot the master cannot send, a master that does not know the request) would cut every connection.
+				_compactionStopped = true;
+				EmergencyLog.Default.Stage("replication: a compaction's connection ended before its snapshot came; this run compacts no more");
+			}
+			_compactionRequest = default;
 			_compactionSnapshot = null;
 			_snapshotChunks.Clear();
 			// Whether the master's version lets this run go on: nothing but the HELLO is sent before it is known.
@@ -500,6 +509,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							Acknowledge(accepted.EventId);
 							await SaveStateAsync();
 							Settle(accepted.EventId, null);
+							Wake(); // with nothing more awaiting, the persisted cursor follows the send loop
 							break;
 						case SnapshotBegin begin:
 							ReceiveSnapshotBegin(begin);
@@ -578,6 +588,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					}
 					known = !added || covered;
 					_heldByMaster.Add(ev.EventId);
+					if (_compactionRequest != default)
+					{
+						_compactionArrivals[ev.EventId] = sequence;
+					}
 				}
 				if (!known)
 				{
@@ -739,8 +753,19 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 						}
 						if (held)
 						{
-							// The master sent it, so it has it: stepped over, never echoed. With nothing of ours awaiting an ack the
-							// persisted cursor moves too, so the next run does not walk (or send) it again.
+							// The master sent it, so it has it: stepped over, never echoed. An own event whose ack was lost with its connection
+							// and that came back in the backlog is answered by it. With nothing of ours awaiting an ack the persisted cursor
+							// moves too, so the next run does not walk (or send) it again.
+							bool answered;
+							lock (_skipSet)
+							{
+								answered = _awaitingVerdict.ContainsKey(ev.EventId);
+								_awaitingAt.Remove(ev.EventId);
+							}
+							if (answered)
+							{
+								Settle(ev.EventId, null);
+							}
 							if (_lastSentEventId == _eventReplicationState.LastEventIdFromMe)
 							{
 								_eventReplicationState.LastEventIdFromMe = ev.EventId;
@@ -804,6 +829,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 						_lastSentEventId = default;
 						_lastSentSequence = default;
 						Wake();
+					}
+					else
+					{
+						FollowSendLoop();
 					}
 					await SaveStateAsync();
 					await CompactAsync(wsConnection);
@@ -998,7 +1027,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					_eventReplicationState.ServerWatermark = snapshot.Header.Watermark;
 				}
 			}
-			break; // a snapshot is only ever the first record
+			break; // only a first record counts: a cold load's snapshot may follow writes made while it arrived, and then the kept state is the floor
 		}
 	}
 
@@ -1076,6 +1105,20 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		};
 		_snapshotHeader = null;
 		_snapshotChunks.Clear();
+		if (_compactionRequest != default)
+		{
+			await StoreCompactionAsync(snapshot);
+			_compactionRequest = default; // only once handled: a store that throws leaves it pending, and the reset stops compaction for the run
+		}
+		else
+		{
+			await StoreLoadedSnapshotAsync(snapshot, end);
+		}
+	}
+
+	/// <summary>The snapshot that loads the stream: the first record of an empty log.</summary>
+	async Task StoreLoadedSnapshotAsync(StreamSnapshotEvent snapshot, SnapshotEnd end)
+	{
 		lock (_skipSet)
 		{
 			if (_skipSet.Add(snapshot.EventId))
@@ -1093,22 +1136,70 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			_eventReplicationState.ServerWatermark = end.Watermark;
 			await SaveStateAsync();
 		}
-		_snapshotWatermarks[header.StreamId] = end.Watermark;
+		_snapshotWatermarks[snapshot.Header.StreamId] = end.Watermark;
 		_awaitingSnapshot = false;
 		_snapshotsCutShort = 0; // a snapshot came in: the cuts before it were no pattern
-		if (_compactionRequest != default)
-		{
-			_compactionRequest = default;
-			_compactionSnapshot = snapshot; // the send loop offers the records before it once it has passed them
-			SnapshotsCompacted++;
-		}
-		else
-		{
-			SnapshotsLoaded++;
-		}
+		SnapshotsLoaded++;
 		EmergencyLog.Default.Stage($"replication: snapshot {end.SnapshotId} stored, {end.RecordCount} records in {end.ChunkCount} chunks; the backlog after {end.Watermark} follows");
 		EventsReceived?.Invoke(); // the owner folds it in through the keeper
 		Wake();
+	}
+
+	/// <summary>
+	/// A compaction's snapshot is stored at the log's tail only when it holds everything before it: what the log held when it was asked
+	/// (the send loop had passed it all, nothing of its own unanswered) and, after that, only what the master sent from before the cut: it
+	/// holds this socket's pushes while it cuts, so what it sent before the snapshot was committed before it (an event read before the
+	/// request may be stored after it). An own write, another tab's record or an event from after the cut means the snapshot
+	/// lacks it: folded over it, it would undo it, so the snapshot is dropped and asked for again later. The check and the append are one
+	/// transaction, so another tab cannot slip a record in between.
+	/// </summary>
+	async Task StoreCompactionAsync(StreamSnapshotEvent snapshot)
+	{
+		var tail = _compactionTail;
+		var covered = true;
+		await foreach (var ev in _storage.ReadStreamAsync(StreamKey, _compactionTail, _cts.Token))
+		{
+			bool mastered;
+			Guid sent;
+			lock (_skipSet)
+			{
+				mastered = _heldByMaster.Contains(ev.EventId);
+				sent = _compactionArrivals.TryGetValue(ev.EventId, out var sequence) ? sequence : default;
+			}
+			covered = covered && mastered && (sent == default || sent.CompareBigEndian(snapshot.Header.Watermark) <= 0);
+			tail = ev.SequenceId;
+		}
+		var stored = covered
+			&& !_ended
+			&& _storage is ITailAppendStorage<Event, (Guid Stream, Guid Sequence)> tails
+			&& await tails.AppendAtTailAsync(snapshot, (StreamKey, tail), _cts.Token);
+		if (stored)
+		{
+			lock (_skipSet)
+			{
+				if (_skipSet.Add(snapshot.EventId))
+				{
+					_skipList.AddLast(snapshot.EventId);
+				}
+				_heldByMaster.Add(snapshot.EventId);
+			}
+			_snapshotWatermarks[snapshot.Header.StreamId] = snapshot.Header.Watermark;
+			if (snapshot.Header.Watermark.CompareBigEndian(_eventReplicationState.ServerWatermark) > 0)
+			{
+				_eventReplicationState.ServerWatermark = snapshot.Header.Watermark;
+				await SaveStateAsync();
+			}
+			_compactionSnapshot = snapshot; // the send loop offers the records before it once it has passed them
+			SnapshotsCompacted++;
+			EmergencyLog.Default.Stage($"replication: compaction snapshot {snapshot.EventId} stored at {snapshot.Header.Watermark}");
+			EventsReceived?.Invoke(); // the owner folds it in through the keeper
+			Wake();
+		}
+		else
+		{
+			ResetCompactionCount(); // asked again only once as many records more have come
+			EmergencyLog.Default.Stage($"replication: compaction snapshot {snapshot.EventId} dropped: {(covered ? "the log's tail moved under it" : "the log took a record it does not hold")}");
+		}
 	}
 
 	/// <summary>The master has sent what it held for this connection: what follows is live. An answer to an earlier connection's probe is not.</summary>
@@ -1147,10 +1238,12 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	}
 
 	/// <summary>
-	/// Log compaction, on the send loop (it alone knows how far the log has been offered): a caught-up client with nothing of its own in
-	/// flight whose log holds <see cref="EventReplicationConfig.CompactAfter"/> records past its snapshot asks for the stream's state as
-	/// of now; the snapshot that answers is kept at the log's tail, and once the loop has passed everything before it, those records are
-	/// offered to the projection keeper, which drops them once its projection has folded past the snapshot.
+	/// Log compaction, on the send loop (it alone knows how far the log has been offered): a caught-up client that has passed its whole
+	/// log with nothing of its own in flight, whose log holds <see cref="EventReplicationConfig.CompactAfter"/> records past its snapshot,
+	/// asks for the stream's state as of now (<see cref="StoreCompactionAsync"/>); once the loop has passed the snapshot, the records before
+	/// it are offered to the projection keeper, which drops them once its projection has folded past it. Only on a log that holds a snapshot
+	/// (the projection folds the next one as a compaction's), only where the cold path would
+	/// load a snapshot, and never again in a run whose compaction lost its connection.
 	/// </summary>
 	async Task CompactAsync(System.Net.WebSockets.WebSocket wsConnection)
 	{
@@ -1174,40 +1267,70 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				&& idle
 				&& _isCaughtUp
 				&& !_ended
+				&& !_compactionStopped
+				&& _config.RequestSnapshot
+				&& _foldsSnapshots
+				&& !_snapshotRefused
 				&& StreamKey != default
+				&& _snapshotWatermarks.ContainsKey(StreamKey) // a snapshot in the log: the projection folds the next one as a compaction's
+				&& _lastSentSequence != default
 				&& _storage is IEventLogCompaction { CanCompact: true, }
+				&& !await HoldsAfterAsync(_lastSentSequence)
 				)
 			{
-				_compactionRequest = Guid.CreateVersion7();
-				_compactionSentFrames = FramesSent;
+				lock (_skipSet)
+				{
+					_compactionArrivals.Clear();
+					_compactionTail = _lastSentSequence;
+					_compactionRequest = Guid.CreateVersion7();
+				}
 				EmergencyLog.Default.Stage($"replication: {records} records past the log's snapshot; asking for the stream's state to compact it");
 				await wsConnection.SendOperationAsync(_networkSerializationService, new SnapshotRequest { RequestId = _compactionRequest, StreamId = StreamKey, }, _cts.Token);
 			}
 		}
 	}
 
+	// Whether the log holds a record of the stream after this one: one the send loop has not passed yet.
+	async Task<bool> HoldsAfterAsync(Guid sequence)
+	{
+		var holds = false;
+		await foreach (var _ in _storage.ReadStreamAsync(StreamKey, sequence, _cts.Token))
+		{
+			holds = true;
+			break;
+		}
+		return holds;
+	}
+
 	/// <summary>
-	/// Offers the records before the compaction's snapshot for dropping once the send loop has passed them all with nothing of its own
-	/// unanswered: every own event before it reached the master before the cut, so the snapshot holds it. The projection keeper drops
-	/// them once its projection has folded past the snapshot. An own event sent after the request may have landed after the cut: then
-	/// the snapshot stays beside the log, and the next round compacts.
+	/// Offers the records before the compaction's snapshot for dropping once the send loop has passed it: the snapshot holds every record
+	/// before it (<see cref="StoreCompactionAsync"/>). The projection keeper drops them once its projection has folded past the snapshot.
 	/// </summary>
 	void OfferCut(StreamSnapshotEvent stored)
 	{
 		var passed = _eventReplicationState.LastSequenceFromMe.CompareBigEndian(stored.SequenceId) >= 0;
-		if (FramesSent != _compactionSentFrames)
-		{
-			_compactionSnapshot = null;
-			ResetCompactionCount();
-			EmergencyLog.Default.Stage($"replication: snapshot {stored.EventId} kept beside the log: own events went out while it was cut");
-		}
-		else if (passed && !_ended && _storage is IEventLogCompaction compaction)
+		if (passed && !_ended && _storage is IEventLogCompaction compaction)
 		{
 			_compactionSnapshot = null;
 			compaction.OfferCut(stored.StreamId, stored.SequenceId);
 			ResetCompactionCount();
 			EmergencyLog.Default.Stage($"replication: the records before snapshot {stored.EventId} ({stored.Header.EntityCount} records at {stored.Header.Watermark}) are offered for compaction");
 			EventsReceived?.Invoke(); // the owner folds the snapshot in, and the keeper then drops what is before it
+		}
+	}
+
+	/// <summary>With nothing of its own awaiting the master, the persisted cursor follows the send loop: all it passed is the master's.</summary>
+	void FollowSendLoop()
+	{
+		bool idle;
+		lock (_skipSet)
+		{
+			idle = _awaitingVerdict.Count == 0;
+		}
+		if (idle && _lastSentEventId != default && _lastSentSequence != default)
+		{
+			_eventReplicationState.LastEventIdFromMe = _lastSentEventId;
+			_eventReplicationState.LastSequenceFromMe = _lastSentSequence;
 		}
 	}
 

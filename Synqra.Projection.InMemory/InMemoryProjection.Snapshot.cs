@@ -15,35 +15,143 @@ public partial class InMemoryProjection
 	/// the records after it.
 	/// </summary>
 	/// <remarks>
-	/// A snapshot folded into a projection that already holds state is a compaction's (plans/snapshot.md §6): the master's state as of
-	/// now. Every entity that differs from it (an entity, facet or link missing or with other data, or one only here) is rebuilt from it,
-	/// and the difference is logged once at Warning with the ids: a browser log that lost events (TODO.md, "Missing events in a browser
-	/// log") heals and says so, and events the compaction dropped before this fold read them are not lost.
+	/// The first snapshot this projection folds is added on top of what it holds, as it always was: a cold load's, which writes made
+	/// while it arrived may precede in the log. One folded after it is a compaction's (plans/snapshot.md §6), the master's state as of
+	/// now: a compaction needs a snapshot in the log. Every entity that differs from it (an entity, facet or link missing or with other
+	/// data, or one only here) is rebuilt from it, and the difference is logged once at Warning with the ids: a browser log that lost
+	/// events (TODO.md, "Missing events in a browser log") heals and says so. Such a snapshot is decoded whole first: one this build
+	/// cannot read in full changes nothing (a record it misses would count as "only here" and be removed), and its cut is withdrawn, so
+	/// the records before it stay. An entity this projection's own events after it in the log touched (applied when submitted, the
+	/// snapshot cut before them) keeps its state.
 	/// </remarks>
 	public async Task VisitAsync(StreamSnapshotEvent ev, EventVisitorContext ctx)
 	{
+		var compaction = _snapshotFolded;
+		_snapshotFolded = true;
+		if (compaction)
+		{
+			await FoldCompactionAsync(ev);
+		}
+		else
+		{
+			await FoldLoadedAsync(ev);
+		}
+	}
+
+	// Whether this projection has folded a snapshot of its stream: the next one is a compaction's.
+	bool _snapshotFolded;
+
+	// A loaded snapshot, every record added on top of what this projection holds.
+	async Task FoldLoadedAsync(StreamSnapshotEvent ev)
+	{
 		var reader = new SnapshotChunkReader(new SnapshotSchema(_serializerFactory).CreateReader(ev.Header));
-		var records = new List<SnapshotRecord>();
+		var owners = new Dictionary<Guid, (TypeMetadata Type, Guid Version)>();
+		var applied = 0L;
 		var skipped = 0L;
 		foreach (var chunk in ev.Chunks.OrderBy(x => x.Index))
 		{
+			List<SnapshotRecord> records;
 			try
 			{
-				records.AddRange(reader.Read(chunk));
+				records = reader.Read(chunk);
 			}
 			catch (Exception ex)
 			{
 				EmergencyLog.Default.LogError(ex, $"InMemoryProjection: chunk {chunk.Index} of snapshot {ev.Header.SnapshotId} of stream {StreamId} does not decode; its {chunk.Count} records are stepped over.");
+				records = [];
 				skipped += chunk.Count;
 			}
+			foreach (var record in records)
+			{
+				if (await TryApplyRecordAsync(ev, record, owners))
+				{
+					applied++;
+				}
+				else
+				{
+					skipped++;
+				}
+			}
 		}
-		var comparing = !_attachedObjectsById.IsEmpty;
-		var rebuilt = comparing ? await RemoveDifferingAsync(ev, records) : 0;
+		EmergencyLog.Default.Stage($"projection {StreamId}: snapshot at {ev.Header.Watermark} applied, {applied} records, {owners.Count} entities, {skipped} stepped over");
+	}
+
+	// A compaction's snapshot: decoded whole, then every entity that differs from it is rebuilt, unless an own later event touched it.
+	async Task FoldCompactionAsync(StreamSnapshotEvent ev)
+	{
+		var records = new List<SnapshotRecord>();
+		var incomplete = false;
+		SnapshotChunkReader? reader = null;
+		try
+		{
+			reader = new SnapshotChunkReader(new SnapshotSchema(_serializerFactory).CreateReader(ev.Header));
+		}
+		catch (SnapshotSchemaRefusedException refused)
+		{
+			EmergencyLog.Default.LogError(refused, $"InMemoryProjection: compaction snapshot {ev.Header.SnapshotId} of stream {StreamId} has a header this build refuses.");
+			incomplete = true;
+		}
+		foreach (var chunk in reader is null ? Enumerable.Empty<SnapshotChunk>() : ev.Chunks.OrderBy(x => x.Index))
+		{
+			try
+			{
+				records.AddRange(reader!.Read(chunk));
+			}
+			catch (Exception ex)
+			{
+				EmergencyLog.Default.LogError(ex, $"InMemoryProjection: chunk {chunk.Index} of compaction snapshot {ev.Header.SnapshotId} of stream {StreamId} does not decode.");
+				incomplete = true;
+			}
+		}
+		if (incomplete)
+		{
+			EmergencyLog.Default.LogError($"InMemoryProjection: compaction snapshot {ev.Header.SnapshotId} of stream {StreamId} does not decode in full; it changes nothing here and the records before it stay.");
+			if (_eventStorage is IEventLogCompaction compaction)
+			{
+				compaction.WithdrawCut(StreamId, ev.SequenceId);
+			}
+		}
+		else
+		{
+			await RebuildFromAsync(ev, records, await FindOwnLaterAsync(ev));
+		}
+	}
+
+	// The entities this projection's own events after the snapshot touched: in the log after it, applied when submitted, not yet reached.
+	async Task<HashSet<Guid>> FindOwnLaterAsync(StreamSnapshotEvent ev)
+	{
+		var touched = new HashSet<Guid>();
+		if (_ownAhead.Count > 0 && _eventStorage is { } log)
+		{
+			await foreach (var later in log.ReadStreamAsync(StreamId, ev.SequenceId))
+			{
+				if (later is SingleObjectEvent single && _ownAhead.Contains(later.EventId))
+				{
+					touched.Add(single.TargetId);
+					if (single is ComponentAddedEvent { Data: Link link, })
+					{
+						touched.Add(link.SourceId);
+						touched.Add(link.TargetId);
+					}
+				}
+			}
+		}
+		return touched;
+	}
+
+	async Task RebuildFromAsync(StreamSnapshotEvent ev, List<SnapshotRecord> records, HashSet<Guid> ownLater)
+	{
+		var rebuilt = await RemoveDifferingAsync(ev, records, ownLater);
 		var owners = new Dictionary<Guid, (TypeMetadata Type, Guid Version)>();
 		var applied = 0L;
+		var skipped = 0L;
 		foreach (var record in records)
 		{
-			if (comparing && Holds(record))
+			if (ownLater.Contains(record.Owner ?? record.ComponentId))
+			{
+				// its state is the snapshot's and the own events after it, already applied
+			}
+			else if (Holds(record))
 			{
 				if (record.IsRoot)
 				{
@@ -59,7 +167,7 @@ public partial class InMemoryProjection
 				skipped++;
 			}
 		}
-		EmergencyLog.Default.Stage($"projection {StreamId}: snapshot at {ev.Header.Watermark} applied, {applied} records, {owners.Count} entities, {skipped} stepped over{(comparing ? $", {rebuilt} entities rebuilt" : "")}");
+		EmergencyLog.Default.Stage($"projection {StreamId}: compaction snapshot at {ev.Header.Watermark} applied, {applied} records, {owners.Count} entities, {skipped} stepped over, {rebuilt} entities rebuilt, {ownLater.Count} kept for own later writes");
 	}
 
 	// Whether this projection holds the record already: an entity, a link or a facet by its id.
@@ -74,7 +182,7 @@ public partial class InMemoryProjection
 	/// data, facets or links differ, and one the master does not hold. An entity the snapshot holds and this projection lacks is simply
 	/// added by them. Returns how many entities differed, after logging them.
 	/// </summary>
-	async Task<int> RemoveDifferingAsync(StreamSnapshotEvent ev, List<SnapshotRecord> records)
+	async Task<int> RemoveDifferingAsync(StreamSnapshotEvent ev, List<SnapshotRecord> records, HashSet<Guid> ownLater)
 	{
 		var copier = new DataCopier(_serializerFactory.CreateSerializer());
 		var byEntity = records.ToLookup(record => record.Owner ?? record.ComponentId);
@@ -82,7 +190,11 @@ public partial class InMemoryProjection
 		var missing = 0;
 		foreach (var entity in byEntity)
 		{
-			if (!_attachedObjectsById.ContainsKey(entity.Key))
+			if (ownLater.Contains(entity.Key))
+			{
+				// kept: own writes after the snapshot changed it
+			}
+			else if (!_attachedObjectsById.ContainsKey(entity.Key))
 			{
 				missing++;
 			}
@@ -92,7 +204,7 @@ public partial class InMemoryProjection
 			}
 		}
 		var extra = _attachedObjectsById
-			.Where(x => x.Value.Target is not null and not Command && !byEntity.Contains(x.Key))
+			.Where(x => x.Value.Target is not null and not Command && !byEntity.Contains(x.Key) && !ownLater.Contains(x.Key))
 			.Select(x => x.Key)
 			.ToList()
 			;

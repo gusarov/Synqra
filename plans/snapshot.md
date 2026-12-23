@@ -145,10 +145,15 @@ reader of that projection has today; the repair is the projection rebuild, not t
 ### 6. Phase 2 — warm loads, compaction
 
 Warm loads are covered by §5: the snapshot is the first record of the client's log, so every load folds it and then the events
-after it, and the header kept with it is what makes a months-old snapshot readable. What remains of phase 2 is **compaction**:
-the client rewrites its snapshot from its in-memory state (same writer, §3) when the log past it grows beyond a threshold, and
-only then truncates the log below the new one — the "compaction horizon" of docs/model.md. A stored snapshot whose header a
-later build refuses must be dropped and fetched again (today the fold steps over it and logs an error). Tracked in TODO.md.
+after it, and the header kept with it is what makes a months-old snapshot readable.
+
+**Compaction (as built, off by default: `CompactAfter` 0).** Past `CompactAfter` records a caught-up client whose send loop has
+nothing of its own awaiting the master asks for a snapshot of now (`SnapshotRequest`); the master holds that socket's pushes
+while it cuts. The snapshot is stored only if the log's tail is still where it was at the request, apart from master events the
+snapshot covers (`ITailAppendStorage.AppendAtTailAsync` with the expected tail): an own write, or another tab's record, made
+meanwhile drops it. A projection that holds the stream folds it only if it decodes in full; otherwise it changes nothing and
+withdraws the cut (`IEventLogCompaction.WithdrawCut`). The records before it go once the projection folded it. A connection lost
+with a request pending, a master that refuses or cannot fold snapshots, stops compaction for the run. Tracked in TODO.md.
 
 ### 7. Follow-ups and open points
 

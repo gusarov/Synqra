@@ -20,6 +20,7 @@ public sealed class SeedingStream
 		Build = int.TryParse(query["build"], out var build) ? build : 2;
 		TracesStages = query["trace"] == "1";
 		KeepsState = query["keep"] == "1";
+		CompactAfter = int.TryParse(query["compact"], out var compact) ? compact : 0;
 	}
 
 	/// <summary>
@@ -34,6 +35,9 @@ public sealed class SeedingStream
 
 	/// <summary>Whether this load keeps its replication state between loads (<c>?keep=1</c>), as Quotaly's browser does.</summary>
 	public bool KeepsState { get; }
+
+	/// <summary>The log's records past its snapshot that make this load compact it (<c>?compact=</c>); 0, the default, never does.</summary>
+	public int CompactAfter { get; }
 
 	public Guid StreamId { get; }
 
@@ -57,6 +61,7 @@ public sealed class SeedingStream
 			Endpoint = $"{scheme}://{_page.Host}{port}/api/synqra/ws?stream={StreamId:D}",
 			HelloKind = ReplicationHelloKind.UserDefaultMainStream,
 			InitialSubscribeStreamId = StreamId, // the stream it serves: a cold load asks for its state rather than its history
+			CompactAfter = CompactAfter,
 		};
 	}
 }

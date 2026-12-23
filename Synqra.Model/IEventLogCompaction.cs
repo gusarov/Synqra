@@ -13,6 +13,9 @@ public interface IEventLogCompaction
 	/// <summary>Replication: the stream's records before <paramref name="sequence"/> (its snapshot record) may go.</summary>
 	void OfferCut(Guid streamId, Guid sequence);
 
+	/// <summary>A projection could not fold the snapshot at <paramref name="sequence"/>: the records before it stay, whether its cut was offered yet or not.</summary>
+	void WithdrawCut(Guid streamId, Guid sequence);
+
 	/// <summary>The keeper: drops the records before the offered cut once <paramref name="foldedTo"/> is at or past it; true when it did.</summary>
 	Task<bool> CompactFoldedAsync(Guid streamId, Guid foldedTo, CancellationToken cancellationToken = default);
 }

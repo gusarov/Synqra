@@ -179,11 +179,13 @@ public class SharedBrowserLogTests : TestsStateManagement
 		}
 
 		/// <summary>One tab's view of the shared store: every read and write is the store's; an append that lands is told to the other tabs.</summary>
-		public sealed class Tab(SharedTailStore store) : ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>, IPeerAppendBlobStorage
+		public sealed class Tab(SharedTailStore store) : ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>, IPeerAppendBlobStorage, IRangeDeletableBlobStorage<(Guid Stream, Guid Sequence)>
 		{
 			public event Action? PeerAppended;
 
 			public void HearPeerAppend() => PeerAppended?.Invoke();
+
+			public Task DeleteBeforeAsync(Guid partition, (Guid Stream, Guid Sequence) before, CancellationToken cancellationToken = default) => store.DeleteBeforeAsync(partition, before);
 
 			public async ValueTask<TailAppendResult> AppendAtTailAsync((Guid Stream, Guid Sequence) key, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, (Guid Stream, Guid Sequence) expectedTail, CancellationToken cancellationToken = default)
 			{
@@ -257,6 +259,19 @@ public class SharedBrowserLogTests : TestsStateManagement
 
 		/// <summary>Runs once, before the next listing of keys is taken: another writer's write in between.</summary>
 		public Func<Task>? BeforeNextList { get; set; }
+
+		/// <summary>Log compaction: the partition's records before the key go (their tags stay; nothing here appends them again).</summary>
+		public Task DeleteBeforeAsync(Guid partition, (Guid Stream, Guid Sequence) before)
+		{
+			lock (_blobs)
+			{
+				foreach (var key in _blobs.Keys.Where(x => x.Stream == partition && x.Sequence.CompareBigEndian(before.Sequence) < 0).ToList())
+				{
+					_blobs.Remove(key);
+				}
+			}
+			return Task.CompletedTask;
+		}
 
 		public ValueTask<(Guid Stream, Guid Sequence)> ReadTailAsync(Guid? partition = null, CancellationToken cancellationToken = default)
 		{
