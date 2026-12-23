@@ -36,7 +36,8 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 		}
 		await WaitUntilAsync(() => SubjectsOf(client).Count == 5, "the client holds the master's tasks");
 		var states = new BlobReplicationStateStore(tab);
-		await WaitUntilAsync(async () => (await states.LoadAsync(streamId))?.ServerWatermark is { } kept && kept != default, "the state names a watermark");
+		var last = (await EventsAsync(master.Events)).Last().SequenceId;
+		await WaitUntilAsync(async () => (await states.LoadAsync(streamId))?.ServerWatermark == last, "the state names the master's last event");
 		await Assert.That((await EventsAsync(client.Events)).Count).IsEqualTo((await EventsAsync(master.Events)).Count).Because("the state is no record of the log");
 		await client.Host.StopAsync();
 
