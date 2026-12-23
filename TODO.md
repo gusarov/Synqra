@@ -18,6 +18,17 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
   with every event after it. Rewrite the snapshot from the in-memory state (`SnapshotChunkWriter`, the same record format)
   once the log past it grows beyond a threshold, append it, and only then truncate the log below it; the client's IndexedDB
   log then stays proportional to state, not history (plans/snapshot.md §6).
+  A first version (#230) was taken out: its fold rebuilt what differed from a snapshot and undid the client's own writes. It
+  comes back only with the tests of `StreamSnapshotOwnWritesTests.cs` green, and with tests for:
+  - a write made while the compaction's own snapshot is being cut, by this tab or by another one over the same log;
+  - a compaction snapshot that cannot be read or stored: the records before it stay, and it is not asked for again on every reconnect;
+  - what a second snapshot in one log (two tabs opened together) does today, with no compaction. These fail now, so they have no
+    test yet: it repeats every facet a node may hold several of (two equal labels), and it brings back a node deleted before it;
+  - an edit of the master's entity that is in the log before its only snapshot (one tab resyncs while another writes): the entity
+    is not there yet when the edit is folded, so the resynced tab and every reload show the old value. It fails now too.
+- [ ] **Force Resync in one tab breaks the others.** The wipe (`clearStore`) takes the log's schema records too, and a tab still open
+  keeps writing records that point at them. Once its cached copy of such a record is collected, reading it back throws ("No schema
+  record is known for slot 1") and that tab's replication stops. The writes not sent by then never reach the master.
 - [ ] **Server log retention.** Nothing truncates the master's Mongo log. Snapshots make a cold client independent of
   history, so a retention policy (keep N days, or everything after the oldest watermark a client still resumes from) is now
   possible; decide it with the undo/audit needs of the command log.

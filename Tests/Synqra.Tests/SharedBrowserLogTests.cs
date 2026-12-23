@@ -179,7 +179,7 @@ public class SharedBrowserLogTests : TestsStateManagement
 		}
 
 		/// <summary>One tab's view of the shared store: every read and write is the store's; an append that lands is told to the other tabs.</summary>
-		public sealed class Tab(SharedTailStore store) : ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>, IPeerAppendBlobStorage
+		public sealed class Tab(SharedTailStore store) : ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>, IPeerAppendBlobStorage, IClearableBlobStorage
 		{
 			public event Action? PeerAppended;
 
@@ -208,6 +208,8 @@ public class SharedBrowserLogTests : TestsStateManagement
 			public ValueTask DeleteBlobAsync((Guid Stream, Guid Sequence) key, CancellationToken cancellationToken = default) => store.DeleteBlobAsync(key, cancellationToken);
 
 			public void RememberMetadataPath((Guid Stream, Guid Sequence) key, string path) => store.RememberMetadataPath(key, path);
+
+			public Task ClearAllAsync(CancellationToken cancellationToken = default) => store.ClearAllAsync();
 
 			public void Dispose()
 			{
@@ -257,6 +259,23 @@ public class SharedBrowserLogTests : TestsStateManagement
 
 		/// <summary>Runs once, before the next listing of keys is taken: another writer's write in between.</summary>
 		public Func<Task>? BeforeNextList { get; set; }
+
+		/// <summary>
+		/// A Force Resync's wipe: every event record and tag goes, for every tab. IndexedDB's clearStore takes the schema records too, and
+		/// what another open tab writes next then cannot be read back (TODO.md): kept here, so a test of the fold does not depend on it.
+		/// </summary>
+		public Task ClearAllAsync()
+		{
+			lock (_blobs)
+			{
+				foreach (var key in _blobs.Keys.Where(x => x.Stream != SynqraGuids.SynqraMetadataPartitionId).ToList())
+				{
+					_blobs.Remove(key);
+				}
+				_tags.Clear();
+			}
+			return Task.CompletedTask;
+		}
 
 		public ValueTask<(Guid Stream, Guid Sequence)> ReadTailAsync(Guid? partition = null, CancellationToken cancellationToken = default)
 		{
