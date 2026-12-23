@@ -264,6 +264,7 @@ public class SbxSerializer : ISbxSerializer
 		Map(-88, typeof(StreamSnapshotEvent));
 		Map(-89, typeof(CatchUpRequest));
 		Map(-90, typeof(CaughtUp));
+		// -91 is retired (the reverted SnapshotRequest, #230) and must not be reused: a log written by a #230 build names it.
 	}
 
 	SbxSerializer? _spanshotPrimitives;

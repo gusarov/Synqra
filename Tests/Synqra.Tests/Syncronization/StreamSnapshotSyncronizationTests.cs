@@ -22,7 +22,7 @@ namespace Synqra.Tests.Syncronization;
 /// payload, edits and a delete — and compares what a client holds with what the master holds, entity by entity.
 /// </summary>
 [NotInParallel] // the Mongo-backed masters share one mongod
-internal class StreamSnapshotSyncronizationTests : BaseTest
+internal partial class StreamSnapshotSyncronizationTests : BaseTest
 {
 	const int PropagationTimeoutMs = 30_000;
 	const int SceneNodes = 40;
