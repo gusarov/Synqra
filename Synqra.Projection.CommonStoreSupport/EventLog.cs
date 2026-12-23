@@ -11,7 +11,7 @@ namespace Synqra;
 /// <see cref="ServerEventLog"/> keeps a client's proposal (commit order), <see cref="ClientEventLog"/> takes the next
 /// local stamp (arrival order). A stamp from another log is never kept: one log, one clock.
 /// </summary>
-public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage, ITruncatableAppendStorage<(Guid Stream, Guid Sequence)>, IEventLogCompaction
+public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage
 {
 	readonly IAppendStorage<Event, (Guid Stream, Guid Sequence)> _inner;
 	readonly EventSequencer _sequencer;
@@ -228,31 +228,6 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		=> _inner is IClearableAppendStorage clearable
 			? clearable.ClearAllAsync(cancellationToken)
 			: throw new NotSupportedException($"{_inner.GetType().Name} cannot be cleared: it is a durable store, not a client's local copy.");
-
-	public bool CanTruncate => _inner is ITruncatableAppendStorage<(Guid Stream, Guid Sequence)> { CanTruncate: true, };
-
-	// The cut replication offered per stream, until the keeper has folded past it.
-	readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, Guid> _cuts = new();
-
-	public bool CanCompact => CanTruncate;
-
-	public void OfferCut(Guid streamId, Guid sequence) => _cuts[streamId] = sequence;
-
-	public async Task<bool> CompactFoldedAsync(Guid streamId, Guid foldedTo, CancellationToken cancellationToken = default)
-	{
-		var compacted = false;
-		if (_cuts.TryGetValue(streamId, out var cut) && foldedTo.CompareBigEndian(cut) >= 0 && _cuts.TryRemove(new KeyValuePair<Guid, Guid>(streamId, cut)))
-		{
-			await DeleteBeforeAsync((streamId, cut), cancellationToken);
-			compacted = true;
-		}
-		return compacted;
-	}
-
-	public Task DeleteBeforeAsync((Guid Stream, Guid Sequence) before, CancellationToken cancellationToken = default)
-		=> _inner is ITruncatableAppendStorage<(Guid Stream, Guid Sequence)> truncatable
-			? truncatable.DeleteBeforeAsync(before, cancellationToken)
-			: throw new NotSupportedException($"{_inner.GetType().Name} cannot drop records: the log is not compacted.");
 
 	public void Dispose() => _inner.Dispose();
 

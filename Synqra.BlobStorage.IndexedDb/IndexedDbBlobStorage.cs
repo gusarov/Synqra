@@ -21,7 +21,6 @@ internal class IndexedDbBlobStorage<TKey> :
 	  ITailAppendBlobStorage<TKey>
 	, IJsonMirrorBlobStorage<TKey>
 	, IClearableBlobStorage
-	, IRangeDeletableBlobStorage<TKey>
 	, IUniqueTagIndex
 	, IPeerAppendBlobStorage
 	where TKey : notnull, IComparable<TKey>
@@ -350,12 +349,6 @@ internal class IndexedDbBlobStorage<TKey> :
 	{
 		await _initTask.Value;
 		await _indexedDbInterop.ClearStoreAsync(_databaseName, _options.ObjectStoreName, _storeName);
-	}
-
-	public async Task DeleteBeforeAsync(Guid partition, TKey before, CancellationToken cancellationToken = default)
-	{
-		await _initTask.Value;
-		await _indexedDbInterop.DeleteBeforeAsync(_databaseName, _options.ObjectStoreName, _storeName, PartitionTextOf(partition)!, _getKeyFromItem(before));
 	}
 
 	public void Dispose()

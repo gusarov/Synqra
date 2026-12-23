@@ -27,8 +27,6 @@ else
         <dd data-testid="online">@(Replication.IsOnline ? "online" : "offline")</dd>
         <dt>Snapshots loaded this load</dt>
         <dd data-testid="snapshots">@Replication.SnapshotsLoaded</dd>
-        <dt>Log compactions this load</dt>
-        <dd data-testid="compactions">@Replication.SnapshotsCompacted</dd>
         <dt>Event frames received this load</dt>
         <dd data-testid="frames">@Replication.FramesReceived</dd>
         <dt>Caught up</dt>

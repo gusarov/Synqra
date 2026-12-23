@@ -176,9 +176,6 @@ public class BlobAppendStorage<T, TKey> : IAppendStorage<T, TKey>, IClearableApp
 		_slot = null; // the schema records went with the log: the next write has this build's kept again
 	}
 
-	/// <summary>Drops the read cache: records it holds may be gone from the store (a compacted log).</summary>
-	protected void ForgetAttached() => _attachedObjectsById.Clear();
-
 	public void Dispose()
 	{
 		_blobStorage.Dispose();

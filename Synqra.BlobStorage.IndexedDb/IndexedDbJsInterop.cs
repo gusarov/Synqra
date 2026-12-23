@@ -116,13 +116,6 @@ public class IndexedDbJsInterop : IAsyncDisposable
 		await module.InvokeVoidAsync("deleteByKey", databaseName, objectStoreName, storeName, keyText);
 	}
 
-	/// <summary>One transaction: the partition's records before the key, and their tags.</summary>
-	public async Task DeleteBeforeAsync(string databaseName, string objectStoreName, string storeName, string partitionText, string beforeKeyText)
-	{
-		var module = await _moduleTask.Value;
-		await module.InvokeVoidAsync("deleteBefore", databaseName, objectStoreName, storeName, partitionText, beforeKeyText);
-	}
-
 	/// <summary>Wipes every record for this storeName within the named database only — used by resync recovery.</summary>
 	public async Task ClearStoreAsync(string databaseName, string objectStoreName, string storeName)
 	{

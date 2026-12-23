@@ -5,7 +5,6 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
-using Synqra.AppendStorage;
 using Synqra.BinarySerializer;
 using System;
 using System.Diagnostics;
@@ -102,110 +101,6 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 
 		await Assert.That(Replication(next).SnapshotsLoaded).IsEqualTo(0).Because("a warm client resumes from its watermark");
 		await Assert.That(Replication(next).FramesReceived).IsEqualTo(delta);
-	}
-
-	// ---------------------------------------------------------------- log compaction (plans/snapshot.md §6)
-
-	/// <summary>
-	/// A warm client's log grew with every event after its snapshot, so its loads slowed with the stream's history (prod 2026-12-21:
-	/// 109,785 events after a 10-day-old snapshot, store ready at 19 s). Past <see cref="EventReplicationConfig.CompactAfter"/> records
-	/// it asks the master for the state as of now and drops the records before it; its next run folds that snapshot and the tail.
-	/// </summary>
-	[Test]
-	[Arguments(false)]
-	[Arguments(true)]
-	public async Task A_client_log_grown_past_its_snapshot_is_compacted_and_the_next_run_loads_it(bool mongo)
-	{
-		var streamId = Guid.NewGuid();
-		var master = await StartMasterAsync(streamId, mongo);
-		var ids = await BuildSceneAsync(master, SceneNodes);
-		var log = new TruncatableLog();
-		var state = new RecordingStateStore();
-		var client = await StartClientAsync(master, streamId, compactAfter: 30, configure: builder =>
-		{
-			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
-			builder.Services.AddSingleton<IEventReplicationStateStore>(state);
-		});
-		await ExpectSameSceneAsync(client, master, "the client holds the master's scene");
-		var cold = log.First!.EventId;
-
-		for (var i = 0; i < 40; i++)
-		{
-			await RunOnMasterAsync(master, store => RenameAsync(store, ids[i % 10], $"renamed {i}"));
-		}
-		await ExpectSameSceneAsync(client, master, "the client takes the master's renames");
-		// the records before the new snapshot are gone, the cold one with them; the tail after it may already exceed CompactAfter (a rename is
-		// two frames, and what arrives while the cut is offered counts towards the next round)
-		await WaitUntilAsync(() => Task.FromResult(log.First is StreamSnapshotEvent compacted && compacted.EventId != cold && Replication(client).SnapshotsCompacted >= 1), () => $"the client's log is compacted behind a snapshot of now: {DescribeLog(log, cold)}, {Replication(client).SnapshotsCompacted} compactions, caught up {Replication(client).IsCaughtUp}, {Replication(client).FramesSent} frames sent, {Replication(client).FramesReceived} received");
-		await Task.Delay(500); // the state follows the last frame
-		await client.Host.StopAsync();
-
-		var next = await StartClientAsync(master, streamId, compactAfter: 30, configure: builder =>
-		{
-			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
-			builder.Services.AddSingleton<IEventReplicationStateStore>(new RecordingStateStore(state.Saved));
-		});
-		await ExpectSameSceneAsync(next, master, "the next run folds the compacted log and holds the master's scene");
-		await Assert.That(Replication(next).SnapshotsLoaded).IsEqualTo(0).Because("a warm client resumes from its watermark");
-	}
-
-	/// <summary>
-	/// A browser log that lost events (TODO.md: a prod log held 12,928 of the master's 14,594) never got them back: a warm client is never
-	/// sent what is older than its watermark. Compaction folds the master's state as of now: an entity it lacked is added and one it held
-	/// stale is rebuilt, both logged, and its next run, from the compacted log, holds the master's scene too. The same rebuild covers a
-	/// fold that runs after the compaction dropped records it had not read yet (a page folds once caught up).
-	/// </summary>
-	[Test]
-	[Arguments(false)]
-	public async Task A_compaction_heals_a_client_that_lost_events(bool mongo)
-	{
-		var streamId = Guid.NewGuid();
-		var master = await StartMasterAsync(streamId, mongo);
-		var ids = await BuildSceneAsync(master, SceneNodes);
-		var log = new TruncatableLog();
-		var state = new RecordingStateStore();
-		var client = await StartClientAsync(master, streamId, compactAfter: 1_000, configure: builder =>
-		{
-			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
-			builder.Services.AddSingleton<IEventReplicationStateStore>(state);
-		});
-		await ExpectSameSceneAsync(client, master, "the client holds the master's scene");
-		var lost = Guid.Empty;
-		await RunOnMasterAsync(master, async store =>
-		{
-			lost = store.IdProvider.CreateComponentId();
-			await AddAsync(store, lost, lost, new SnapshotSceneNode { Name = "a node the client's log loses", Size = 7 });
-		});
-		await RunOnMasterAsync(master, store => RenameAsync(store, ids[4], "a rename the client's log loses"));
-		await ExpectSameSceneAsync(client, master, "the client takes both");
-		await Task.Delay(500);
-		await client.Host.StopAsync();
-		var removed = log.RemoveWhere(ev => ev is ComponentAddedEvent added && added.TargetId == lost || ev is ComponentPropertyChangedEvent changed && Equals(changed.NewValue, "a rename the client's log loses"));
-		await Assert.That(removed).IsEqualTo(2);
-
-		var holed = await StartClientAsync(master, streamId, compactAfter: 10, configure: builder =>
-		{
-			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
-			builder.Services.AddSingleton<IEventReplicationStateStore>(new RecordingStateStore(state.Saved));
-		});
-		await Task.Delay(1_000);
-		await Assert.That(await DescribeAsync(holed)).DoesNotContain("a node the client's log loses").Because("the warm client is not sent what it lost");
-		var cold = log.First!.EventId;
-		for (var i = 0; i < 20; i++)
-		{
-			await RunOnMasterAsync(master, store => RenameAsync(store, ids[10 + i % 10], $"renamed {i}"));
-		}
-		await WaitUntilAsync(() => Task.FromResult(log.First is StreamSnapshotEvent compacted && compacted.EventId != cold), "the client compacts");
-		await ExpectSameSceneAsync(holed, master, "the compaction rebuilds what the client lacked or held stale: the lost node and the lost rename");
-		await Task.Delay(500);
-		await holed.Host.StopAsync();
-
-		var next = await StartClientAsync(master, streamId, compactAfter: 1_000, configure: builder =>
-		{
-			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
-			builder.Services.AddSingleton<IEventReplicationStateStore>(new RecordingStateStore(state.Saved));
-		});
-		await ExpectSameSceneAsync(next, master, "the next run, from the compacted log, holds the master's scene, the lost rename included");
 	}
 
 	/// <summary>
@@ -381,7 +276,7 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 	}
 
 	/// <summary>A client naming its stream (SubscribeTo), so a cold one asks for a snapshot unless told not to.</summary>
-	async Task<SynqraTestNode> StartClientAsync(SynqraTestNode master, Guid streamId, bool requestSnapshot = true, Action<IHostApplicationBuilder>? configure = null, int? compactAfter = null)
+	async Task<SynqraTestNode> StartClientAsync(SynqraTestNode master, Guid streamId, bool requestSnapshot = true, Action<IHostApplicationBuilder>? configure = null)
 	{
 		var client = new SynqraTestNode(streamId, builder =>
 		{
@@ -392,7 +287,6 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 			Port = master.Port,
 			HelloKind = ReplicationHelloKind.SubscribeTo,
 			RequestSnapshot = requestSnapshot,
-			CompactAfter = compactAfter,
 		};
 		await client.Started;
 		await WaitForOnlineAsync(client);
@@ -636,19 +530,6 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 		await Assert.That(await condition()).IsTrue().Because($"timed out waiting until {what}");
 	}
 
-	// The same, with a description of the state taken only when it times out.
-	async Task WaitUntilAsync(Func<Task<bool>> condition, Func<string> what)
-	{
-		var sw = Stopwatch.StartNew();
-		while (!await condition() && (sw.ElapsedMilliseconds < PropagationTimeoutMs || Debugger.IsAttached))
-		{
-			await Task.Delay(100);
-		}
-		await Assert.That(await condition()).IsTrue().Because($"timed out waiting until {what()}");
-	}
-
-	string DescribeLog(TruncatableLog log, Guid cold) => $"{log.Count} log records, the first {log.First?.GetType().Name} {(log.First?.EventId == cold ? "(the cold snapshot)" : log.First?.EventId.ToString())}";
-
 	async Task WaitForOnlineAsync(SynqraTestNode node)
 	{
 		var sw = Stopwatch.StartNew();
@@ -663,98 +544,6 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 	}
 
 	/// <summary>The host's state store, in memory: what a client saved is what its next run loads.</summary>
-	/// <summary>A client's local log in memory, in arrival order, that drops records like IndexedDB does when compacted, and loses events on request.</summary>
-	sealed class TruncatableLog : IAppendStorage<Event, (Guid, Guid)>, ITruncatableAppendStorage<(Guid, Guid)>
-	{
-		readonly SortedDictionary<(Guid, Guid), Event> _events = new(Comparer<(Guid, Guid)>.Create((a, b) => a.Item1.CompareBigEndian(b.Item1) is var first && first != 0 ? first : a.Item2.CompareBigEndian(b.Item2)));
-
-		public bool CanTruncate => true;
-
-		public int Count
-		{
-			get
-			{
-				lock (_events)
-				{
-					return _events.Count;
-				}
-			}
-		}
-
-		public Event? First
-		{
-			get
-			{
-				lock (_events)
-				{
-					return _events.Values.FirstOrDefault();
-				}
-			}
-		}
-
-		public int RemoveWhere(Func<Event, bool> lost)
-		{
-			lock (_events)
-			{
-				var gone = _events.Where(x => lost(x.Value)).Select(x => x.Key).ToList();
-				foreach (var key in gone)
-				{
-					_events.Remove(key);
-				}
-				return gone.Count;
-			}
-		}
-
-		public Task AppendAsync(Event item, CancellationToken cancellationToken = default)
-		{
-			lock (_events)
-			{
-				_events.Add((item.StreamId, item.SequenceId), item);
-			}
-			return Task.CompletedTask;
-		}
-
-		public Task<Event> GetAsync((Guid, Guid) key, CancellationToken cancellationToken = default)
-		{
-			lock (_events)
-			{
-				return Task.FromResult(_events[key]);
-			}
-		}
-
-		public async IAsyncEnumerable<Event> GetAllAsync((Guid, Guid) from = default, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
-		{
-			List<Event> after;
-			lock (_events)
-			{
-				after = [.. _events.Where(e => from == default || _events.Comparer.Compare(e.Key, from) > 0).Select(e => e.Value)];
-			}
-			foreach (var ev in after)
-			{
-				await Task.Yield();
-				yield return ev;
-			}
-		}
-
-		public Task DeleteBeforeAsync((Guid, Guid) before, CancellationToken cancellationToken = default)
-		{
-			lock (_events)
-			{
-				foreach (var key in _events.Keys.Where(key => key.Item1 == before.Item1 && _events.Comparer.Compare(key, before) < 0).ToList())
-				{
-					_events.Remove(key);
-				}
-			}
-			return Task.CompletedTask;
-		}
-
-		public void Dispose()
-		{
-		}
-
-		public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-	}
-
 	sealed class RecordingStateStore(EventReplicationState? remembered = null) : IEventReplicationStateStore
 	{
 		public EventReplicationState? Saved { get; private set; } = remembered;
@@ -767,7 +556,7 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 			return Task.CompletedTask;
 		}
 
-		EventReplicationState Copy(EventReplicationState state) => new() { MyNodeId = state.MyNodeId, LastEventIdFromMe = state.LastEventIdFromMe, LastSequenceFromMe = state.LastSequenceFromMe, ServerWatermark = state.ServerWatermark };
+		EventReplicationState Copy(EventReplicationState state) => new() { MyNodeId = state.MyNodeId, LastEventIdFromMe = state.LastEventIdFromMe, ServerWatermark = state.ServerWatermark };
 	}
 
 	/// <summary>A source whose cut stops after its first record until the test lets it go on: a snapshot the master is still sending.</summary>
