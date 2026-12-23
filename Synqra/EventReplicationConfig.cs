@@ -69,8 +69,9 @@ public class EventReplicationConfig
 	/// nothing of its own awaiting the master asks for the stream's state as of now, stores it as its log's new snapshot and drops
 	/// the records before it, so a warm load folds a snapshot and a short tail whatever the history. 0 never compacts; a log that
 	/// cannot drop records (<see cref="IEventLogCompaction"/>) is never compacted either; the records go once the projection keeper has folded past the snapshot.
+	/// Off by default: switching it on is the owner's decision.
 	/// </summary>
-	public virtual int CompactAfter { get; set; } = 5_000;
+	public virtual int CompactAfter { get; set; }
 
 	/// <summary>
 	/// How long a connection may stay silent before its catch-up is in: with no frame and no <see cref="CaughtUp"/> for this long,
