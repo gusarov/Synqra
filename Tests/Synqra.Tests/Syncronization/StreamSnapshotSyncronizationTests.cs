@@ -761,10 +761,11 @@ internal class StreamSnapshotSyncronizationTests : BaseTest
 		var records = log.Count;
 		var cut = Guid.CreateVersion7();
 		compaction.OfferCut(streamId, cut);
+		var foldedPast = Guid.CreateVersion7(DateTimeOffset.UtcNow.AddSeconds(1)); // v7 ids of one millisecond are not ordered
 		log.FailsNextDelete = true;
-		await Assert.ThrowsAsync<IOException>(async () => await compaction.CompactFoldedAsync(streamId, Guid.CreateVersion7()));
+		await Assert.ThrowsAsync<IOException>(async () => await compaction.CompactFoldedAsync(streamId, foldedPast));
 		await Assert.That(log.Count).IsEqualTo(records);
-		await Assert.That(await compaction.CompactFoldedAsync(streamId, Guid.CreateVersion7())).IsTrue().Because("the cut was kept");
+		await Assert.That(await compaction.CompactFoldedAsync(streamId, foldedPast)).IsTrue().Because("the cut was kept");
 		await Assert.That(log.Count).IsEqualTo(0).Because("every record was before the cut");
 	}
 
