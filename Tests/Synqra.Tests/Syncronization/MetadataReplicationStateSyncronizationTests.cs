@@ -179,6 +179,80 @@ internal class MetadataReplicationStateSyncronizationTests : BaseTest
 		await Assert.That((await states.LoadAsync(streamId))?.ServerWatermark).IsEqualTo(marks[^1]);
 	}
 
+	/// <summary>Twenty saves that queue behind a write cost one more write, of the newest state.</summary>
+	[Test]
+	public async Task Saves_queued_behind_a_write_are_written_once()
+	{
+		var metadata = new GatedMetadata();
+		var states = new MetadataReplicationStateStore(metadata);
+		var streamId = Guid.NewGuid();
+		var saves = new List<Task> { states.SaveAsync(streamId, new EventReplicationState()), }; // waits at the gate
+		var newest = default(Guid);
+		for (var i = 0; i < 20; i++)
+		{
+			newest = Guid.CreateVersion7();
+			saves.Add(states.SaveAsync(streamId, new EventReplicationState { ServerWatermark = newest, }));
+		}
+		metadata.Gate.SetResult();
+		await Task.WhenAll(saves);
+		await Assert.That(metadata.Written.Count).IsEqualTo(2);
+		await Assert.That(metadata.Written[^1].ServerWatermark).IsEqualTo(newest);
+	}
+
+	/// <summary>Counts the writes, which wait at the gate.</summary>
+	sealed class GatedMetadata : IMetadataStorage
+	{
+		public TaskCompletionSource Gate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		public List<EventReplicationState> Written { get; } = new();
+
+		public ValueTask<T?> ReadMetadataAsync<T>(string path, CancellationToken cancellationToken = default) where T : class => ValueTask.FromResult<T?>(null);
+
+		public async ValueTask WriteMetadataAsync<T>(string path, T value, CancellationToken cancellationToken = default) where T : class
+		{
+			await Gate.Task;
+			Written.Add((EventReplicationState)(object)value); // one write at a time
+		}
+	}
+
+	/// <summary>Metadata belongs to the event log, whichever in-memory storage was registered first.</summary>
+	[Test]
+	public async Task Metadata_is_kept_by_the_event_logs_storage()
+	{
+		var services = new ServiceCollection();
+		services.AddAppendStorageInMemory<Command, Guid>(command => command.CommandId);
+		services.AddAppendStorageInMemory<Event, (Guid, Guid)>(ev => (ev.StreamId, ev.SequenceId));
+		await using var provider = services.BuildServiceProvider();
+		await Assert.That((object)provider.GetRequiredService<IMetadataStorage>()).IsSameReferenceAs(provider.GetRequiredService<IAppendStorage<Event, (Guid, Guid)>>());
+	}
+
+	[Test]
+	public async Task An_event_log_that_keeps_no_metadata_is_named_in_the_error()
+	{
+		var services = new ServiceCollection();
+		services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>, PlainLog>();
+		services.AddAppendStorageInMemory<Event, (Guid, Guid)>(ev => (ev.StreamId, ev.SequenceId));
+		await using var provider = services.BuildServiceProvider();
+		var error = Assert.Throws<InvalidOperationException>(() => provider.GetRequiredService<IMetadataStorage>());
+		await Assert.That(error.Message).Contains(nameof(PlainLog));
+	}
+
+	/// <summary>A host's own log storage, without the metadata capability.</summary>
+	sealed class PlainLog : IAppendStorage<Event, (Guid, Guid)>
+	{
+		public Task AppendAsync(Event item, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+		public Task<Event> GetAsync((Guid, Guid) key, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+		public IAsyncEnumerable<Event> GetAllAsync((Guid, Guid) from = default, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+		public void Dispose()
+		{
+		}
+
+		public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+	}
+
 	/// <summary>
 	/// Another tab writes the same stream's state between this tab's delete and add, so this tab's save is refused. That only keeps an
 	/// older state: the tab still takes the master's events and raises EventsReceived, its writes still leave and settle.

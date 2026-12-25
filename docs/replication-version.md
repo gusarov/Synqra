@@ -49,6 +49,10 @@ passes: no `CatchUpRequest`, no upload.
 | The same build (or either side names none), and the shared schemas agree | no | replicates |
 | Later: a frame this build cannot deserialize, such as a type only the master maps | yes | halts at that frame |
 
+The check covers every type both sides map, including one that never goes over the wire. `EventReplicationState` is a client's
+own record, yet a field added to it halts every open client of an older build until it reloads, like a change to any event.
+Leaving client-only types out of the reply's schema record would lift that; nothing does it today.
+
 A halted run:
 - applies nothing more and moves no watermark past what it applied;
 - starts no new send pass (a pass already under way may finish; its frames read right at the master, because the schemas

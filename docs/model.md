@@ -459,7 +459,7 @@ all-zero = the type itself. Group-4 `<g4>` = `<mode><family><nn>`.
 | `9E04` | `LinkRemovedEvent` | retired | links ride `ComponentDeletedEvent` (§4) |
 | `9300` | `Link` | live | link base — a component (§4); its id is the component id |
 | `8A00` | `Item` | live | File-store envelope |
-| `8A01` | `EventReplicationState` | live | a client's cursors, kept beside its log (`IMetadataStorage`); never sent. SBX number -92 |
+| `8A01` | `EventReplicationState` | live | a client's cursors, kept beside its log (`IMetadataStorage`); never sent. SBX number -92. A field added to it halts older open clients until they reload: the HELLO schema check includes it (replication-version.md) |
 | `9A00` | `TransportOperation` | staging | wire base — local code `00`, matching `8C00`/`8E00` |
 | `9A02` | `EventEnvelope` | staging | carries one event either direction |
 | `9A03` | `SubscribeRequest` | staging | client → master, refusable |

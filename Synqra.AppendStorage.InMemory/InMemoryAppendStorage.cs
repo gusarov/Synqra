@@ -22,7 +22,14 @@ public static class InMemoryAppendStorageExtensions
 	{
 		services.TryAddKeyedSingleton<Func<T, TKey>>("Synqra.AppendStorage.InMemory", getKey);
 		services.TryAddSingleton<IAppendStorage<T, TKey>, InMemoryAppendStorage<T, TKey>>();
-		services.TryAddSingleton<IMetadataStorage>(sp => (IMetadataStorage)sp.GetRequiredService<IAppendStorage<T, TKey>>()); // the first storage registered keeps it
+		if (typeof(T) == typeof(Event)) // metadata is kept beside the event log, not beside whichever storage came first
+		{
+			services.TryAddSingleton<IMetadataStorage>(sp =>
+			{
+				var log = sp.GetRequiredService<IAppendStorage<T, TKey>>();
+				return log as IMetadataStorage ?? throw new InvalidOperationException($"The event log's storage, {log.GetType().Name}, keeps no metadata: it does not implement IMetadataStorage. Register an IMetadataStorage of your own, or an IEventReplicationStateStore that needs none.");
+			});
+		}
 		return services;
 	}
 

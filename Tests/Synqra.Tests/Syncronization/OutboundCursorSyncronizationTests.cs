@@ -87,6 +87,31 @@ internal class OutboundCursorSyncronizationTests : BaseTest
 		await WaitUntilAsync(async () => (await EventIdsAsync(nodeMaster.Events)).IsSupersetOf(stranded), "the stranded events reach the healthy master with no new write");
 	}
 
+	/// <summary>The master stores slowly, so its answer comes after the client's send pass has saved the state: the answer is saved on its own.</summary>
+	[Test]
+	public async Task An_acknowledgement_after_the_send_pass_is_saved()
+	{
+		var streamId = Guid.NewGuid();
+		var slow = new SlowLog();
+		var nodeMaster = new SynqraTestNode(streamId, builder => builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(slow), masterHost: true); // it answers and echoes nothing: an echo would start a send pass, which saves too
+		await nodeMaster.Started;
+		var remembered = new RecordingStateStore();
+		var nodeA = new SynqraTestNode(streamId, builder => builder.Services.AddSingleton<IEventReplicationStateStore>(remembered)) { Port = nodeMaster.Port };
+		await nodeA.Started;
+		await WaitForOnlineAsync(nodeA);
+		var lastSettled = default(Guid);
+		nodeA.Host.Services.GetRequiredService<EventReplicationService>().EventSettled += verdict => lastSettled = verdict.EventId;
+		nodeA.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "answered late" });
+		var written = default(Guid);
+		await foreach (var ev in nodeA.Events.GetAllAsync())
+		{
+			written = ev.EventId;
+		}
+		await WaitUntilAsync(() => Task.FromResult(lastSettled == written), "the master answers the last event");
+		await Task.Delay(1000); // no further send pass comes: nothing is written and the heartbeat is not due
+		await Assert.That(remembered.Saved?.LastEventIdFromMe).IsEqualTo(written);
+	}
+
 	/// <summary>
 	/// An event the master's log already holds is acknowledged, not applied again: after a restart the master's in-memory
 	/// set is empty, and prod 2026-10-22 applied such re-offers to the projection, which refused them (a facet in a slot
@@ -516,6 +541,28 @@ internal class OutboundCursorSyncronizationTests : BaseTest
 				yield return ev;
 			}
 		}
+
+		public void Dispose()
+		{
+		}
+
+		public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+	}
+
+	/// <summary>A master's log that takes its time to store.</summary>
+	sealed class SlowLog : IAppendStorage<Event, (Guid, Guid)>
+	{
+		readonly CountingLog _inner = new();
+
+		public async Task AppendAsync(Event item, CancellationToken cancellationToken = default)
+		{
+			await Task.Delay(300, cancellationToken);
+			await _inner.AppendAsync(item, cancellationToken);
+		}
+
+		public Task<Event> GetAsync((Guid, Guid) key, CancellationToken cancellationToken = default) => _inner.GetAsync(key, cancellationToken);
+
+		public IAsyncEnumerable<Event> GetAllAsync((Guid, Guid) from = default, CancellationToken cancellationToken = default) => _inner.GetAllAsync(from, cancellationToken);
 
 		public void Dispose()
 		{
