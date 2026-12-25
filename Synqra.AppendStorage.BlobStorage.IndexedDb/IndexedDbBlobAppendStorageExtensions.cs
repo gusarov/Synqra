@@ -41,7 +41,11 @@ public static class IndexedDbBlobAppendStorageExtensions
 			services.AddBlobStorageIndexedDb<(Guid Stream, Guid Sequence)>(storeName, x => x.Stream.ToString("N") + x.Sequence.ToString("N"), x => (Guid.Parse(x[..32]), Guid.Parse(x[32..])), configuration);
 			services.TryAddSingleton<IBlobStorage<(Guid Stream, Guid Sequence)>>(sp => sp.GetRequiredKeyedService<IBlobStorage<(Guid Stream, Guid Sequence)>>(storeName));
 			services.TryAddSingleton<IAppendStorage<Event, (Guid Stream, Guid Sequence)>, BlobEventStorage>();
-			services.TryAddSingleton<IMetadataStorage>(sp => (IMetadataStorage)sp.GetRequiredService<IAppendStorage<Event, (Guid Stream, Guid Sequence)>>()); // the log's own
+			services.TryAddSingleton<IMetadataStorage>(sp => // the log's own
+			{
+				var log = sp.GetRequiredService<IAppendStorage<Event, (Guid Stream, Guid Sequence)>>();
+				return log as IMetadataStorage ?? throw new InvalidOperationException($"The event log's storage, {log.GetType().Name}, keeps no metadata: it does not implement IMetadataStorage. Register an IMetadataStorage of your own, or an IEventReplicationStateStore that needs none.");
+			});
 		}
 		return services;
 	}

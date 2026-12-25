@@ -242,7 +242,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	/// <summary>
 	/// The cursors of the last run describe the local log they were saved with: with that log empty (cleared, or a new
-	/// store) they would resume past history this client no longer holds, so only the node id is kept.
+	/// store) they would resume past history this client no longer holds, so only the node id is kept, and the store's are
+	/// cleared before this run takes an event.
 	/// </summary>
 	async Task LoadStateAsync(bool logHoldsEvents)
 	{
@@ -258,7 +259,24 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					_eventReplicationState.LastSequenceFromMe = saved.LastSequenceFromMe;
 					_eventReplicationState.ServerWatermark = saved.ServerWatermark;
 				}
+				else if (saved.ServerWatermark != default || saved.LastEventIdFromMe != default || saved.LastSequenceFromMe != default)
+				{
+					await ClearSavedCursorsAsync();
+				}
 			}
+		}
+	}
+
+	/// <summary>
+	/// Cursors kept over an emptied log (a Force Resync whose last save was refused): once the log holds one event again, the next run
+	/// would resume from them, past history it never took. So a refused save is tried again until it lands, and only then the run goes on.
+	/// </summary>
+	async Task ClearSavedCursorsAsync()
+	{
+		var failures = 0;
+		while (!_cts.IsCancellationRequested && !await TrySaveStateAsync(_cts.Token))
+		{
+			await PauseAsync(CalculateBackoff(++failures));
 		}
 	}
 
@@ -273,8 +291,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 	}
 
-	async Task TrySaveStateAsync(CancellationToken cancellationToken)
+	/// <summary>False when the store refused the state, which is logged.</summary>
+	async Task<bool> TrySaveStateAsync(CancellationToken cancellationToken)
 	{
+		var saved = true;
 		if (_stateStore is not null)
 		{
 			try
@@ -287,11 +307,13 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				{
 					throw;
 				}
-				// Tolerable: the kept state is older than this one, which costs a resend at most; the next save tries again, and cursors
-				// kept over an emptied log are not resumed from (LoadStateAsync).
+				// Tolerable: the kept state is older than this one, which costs a resend at most; the next save tries again. Cursors kept
+				// over an emptied log cost more than that: the next run clears them before it takes an event (LoadStateAsync).
+				saved = false;
 				EmergencyLog.Default.LogWarning(ex, $"EventReplicationService: the replication state of stream {StreamKey} was not saved; the kept one is older.");
 			}
 		}
+		return saved;
 	}
 
 	/// <summary>Drops events from the de-duplication sets: received, but never stored.</summary>
@@ -1543,7 +1565,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		_cts.Cancel();
 		Wake();
 		await WipeLocalAsync();
-		await TrySaveStateAsync(CancellationToken.None); // the cursors of an empty log; refused, the resync still goes on: the log is wiped already
+		await TrySaveStateAsync(CancellationToken.None); // the cursors of an empty log; refused, the resync still goes on, and the next run clears them
 	}
 
 	/// <summary>Empties the local log, the dedup and the cursors in memory; the caller decides whether the run goes on.</summary>
