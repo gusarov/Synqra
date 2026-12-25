@@ -31,7 +31,7 @@ public static class IndexedDbBlobAppendStorageExtensions
 	/// A browser event log on IndexedDB: <see cref="BlobEventStorage"/> keyed by (stream, sequence), which every tab of the
 	/// browser may share. Each append stamps the next sequence after the store's tail and lands once per EventId, in one
 	/// IndexedDB transaction, so tabs agree on one arrival order and one copy of each event. Compose the log on top with
-	/// <c>AddClientEventLog()</c>.
+	/// <c>AddClientEventLog()</c>. Its <see cref="IMetadataStorage"/> keeps records beside the events, in the same store.
 	/// </summary>
 	public static IServiceCollection AddEventStorageBlobIndexedDb(this IServiceCollection services, IConfiguration configuration, string storeName = "Events")
 	{
@@ -41,6 +41,7 @@ public static class IndexedDbBlobAppendStorageExtensions
 			services.AddBlobStorageIndexedDb<(Guid Stream, Guid Sequence)>(storeName, x => x.Stream.ToString("N") + x.Sequence.ToString("N"), x => (Guid.Parse(x[..32]), Guid.Parse(x[32..])), configuration);
 			services.TryAddSingleton<IBlobStorage<(Guid Stream, Guid Sequence)>>(sp => sp.GetRequiredKeyedService<IBlobStorage<(Guid Stream, Guid Sequence)>>(storeName));
 			services.TryAddSingleton<IAppendStorage<Event, (Guid Stream, Guid Sequence)>, BlobEventStorage>();
+			services.TryAddSingleton<IMetadataStorage>(sp => (IMetadataStorage)sp.GetRequiredService<IAppendStorage<Event, (Guid Stream, Guid Sequence)>>()); // the log's own
 		}
 		return services;
 	}

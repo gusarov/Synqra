@@ -459,6 +459,7 @@ all-zero = the type itself. Group-4 `<g4>` = `<mode><family><nn>`.
 | `9E04` | `LinkRemovedEvent` | retired | links ride `ComponentDeletedEvent` (§4) |
 | `9300` | `Link` | live | link base — a component (§4); its id is the component id |
 | `8A00` | `Item` | live | File-store envelope |
+| `8A01` | `EventReplicationState` | live | a client's cursors, kept beside its log (`IMetadataStorage`); never sent. SBX number -92 |
 | `9A00` | `TransportOperation` | staging | wire base — local code `00`, matching `8C00`/`8E00` |
 | `9A02` | `EventEnvelope` | staging | carries one event either direction |
 | `9A03` | `SubscribeRequest` | staging | client → master, refusable |
@@ -674,7 +675,8 @@ gap is expected.
   (`IEventWatermarks.ReadWatermarkAsync`), so a process that has not written the stream since it started still hands out a
   real position. A client keeps the highest it saw (`EventReplicationState.ServerWatermark`, persisted through
   `IEventReplicationStateStore` after the frame's event is in its log; a browser keeps it as a metadata record of its log's
-  own storage, `Synqra.Replication.BlobStorage`), sends it in HELLO, and the backlog is each subscribed
+  own storage, `MetadataReplicationStateStore` over `IMetadataStorage`; one a newer build wrote is unreadable to an older build,
+  which logs it and resumes without it, at the cost of a resend), sends it in HELLO, and the backlog is each subscribed
   stream strictly after it (a known id is never appended twice). An inbound event the log already holds (`IEventLookup`:
   a resend after a lost acknowledgement, offered to a process restarted since) is acknowledged, never applied again; one its
   projection refuses gets `EventRejected`, and the client moves its outbound cursor past it as on an acknowledgement; any other

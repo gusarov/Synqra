@@ -4,9 +4,9 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Synqra.AppendStorage;
 using Synqra.AppendStorage.BlobStorage;
+using Synqra.AppendStorage.InMemory;
 using Synqra.BinarySerializer;
 using Synqra.BlobStorage;
-using Synqra.Replication.BlobStorage;
 using Synqra.Tests.SampleModels.Syncronization;
 using Synqra.Tests.Simulator;
 using Synqra.Tests.TestHelpers;
@@ -15,10 +15,10 @@ using TUnit.Assertions.Extensions;
 namespace Synqra.Tests.Syncronization;
 
 /// <summary>
-/// The replication state kept as a metadata record of the blob storage that holds the client's log (<see cref="BlobReplicationStateStore"/>):
+/// The replication state kept as a metadata record of the storage that holds the client's log (<see cref="MetadataReplicationStateStore"/>):
 /// the next run resumes from the watermark it names, and the log never reads it as an event.
 /// </summary>
-internal class BlobReplicationStateSyncronizationTests : BaseTest
+internal class MetadataReplicationStateSyncronizationTests : BaseTest
 {
 	int PropagationTimeoutMs => 30_000;
 
@@ -36,7 +36,7 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 			master.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = $"task {i}" });
 		}
 		await WaitUntilAsync(() => SubjectsOf(client).Count == 5, "the client holds the master's tasks");
-		var states = new BlobReplicationStateStore(tab);
+		var states = OpenStates(tab);
 		var last = (await EventsAsync(master.Events)).Last().SequenceId;
 		await WaitUntilAsync(async () => (await states.LoadAsync(streamId))?.ServerWatermark == last, "the state names the master's last event");
 		await Assert.That((await EventsAsync(client.Events)).Count).IsEqualTo((await EventsAsync(master.Events)).Count).Because("the state is no record of the log");
@@ -51,14 +51,6 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 		await Assert.That(Replication(next).FramesReceived).IsEqualTo(delta).Because("it resumes from the kept watermark, not from the start");
 	}
 
-	// The record as every build of version 1 lays it out: the version, then four big-endian Guids. Written out, so a change of it fails here.
-	const string KnownRecord = "01"
-		+ "11111111222233334444555555555555"
-		+ "aaaaaaaabbbbccccddddeeeeeeeeeeee"
-		+ "01020304050607080910111213141516"
-		+ "f0e0d0c0b0a090807060504030201000"
-		;
-
 	EventReplicationState CreateKnownState() => new()
 	{
 		MyNodeId = Guid.Parse("11111111-2222-3333-4444-555555555555"),
@@ -71,51 +63,101 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 	{
 		var known = CreateKnownState();
 		await Assert.That(state).IsNotNull();
-		await Assert.That(state!.MyNodeId).IsEqualTo(known.MyNodeId);
-		await Assert.That(state.LastEventIdFromMe).IsEqualTo(known.LastEventIdFromMe);
-		await Assert.That(state.LastSequenceFromMe).IsEqualTo(known.LastSequenceFromMe);
-		await Assert.That(state.ServerWatermark).IsEqualTo(known.ServerWatermark);
+		foreach (var property in typeof(EventReplicationState).GetProperties()) // a property added later and not copied or stored fails here
+		{
+			await Assert.That(property.GetValue(known)).IsNotEqualTo(Guid.Empty).Because($"the known state sets {property.Name}");
+			await Assert.That(property.GetValue(state)).IsEqualTo(property.GetValue(known)).Because(property.Name);
+		}
 	}
 
-	/// <summary>A newer build adds its fields at the end: this one reads those it knows and ignores the rest.</summary>
+	IMetadataStorage OpenMetadata(SharedBrowserLogTests.SharedTailStore.Tab tab) => new BlobEventStorage(tab, new SbxFactory());
+
+	MetadataReplicationStateStore OpenStates(SharedBrowserLogTests.SharedTailStore.Tab tab) => new(OpenMetadata(tab));
+
+	sealed class SbxFactory : ISbxSerializerFactory
+	{
+		public ISbxSerializer CreateSerializer()
+		{
+			var serializer = new SbxSerializer();
+			serializer.Snapshot();
+			return serializer;
+		}
+	}
+
+	// A state as the first release writes it, byte for byte: every later build has to read it. Never regenerate it.
+	const string FirstReleaseRecord = "0301b7016d5ffd4401021111111122223333444455555555555502aaaaaaaabbbbccccddddeeeeeeeeeeee020403020106050807091011121314151602c0d0e0f0a0b080907060504030201000";
+
 	[Test]
-	[Arguments("")]
-	[Arguments("2a")]
-	[Arguments("99999999999999999999999999999999ff")]
-	public async Task A_state_written_by_a_newer_build_is_read(string addedByANewerBuild)
+	public async Task A_state_the_first_release_wrote_is_read()
 	{
 		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
 		var streamId = Guid.NewGuid();
-		await tab.WriteMetadataAsync($".replication/{streamId:N}", Convert.FromHexString(KnownRecord + addedByANewerBuild));
-		await ExpectKnownStateAsync(await new BlobReplicationStateStore(tab).LoadAsync(streamId));
+		await tab.WriteMetadataAsync($".replication/{streamId:N}", Convert.FromHexString(FirstReleaseRecord));
+		await ExpectKnownStateAsync(await OpenStates(tab).LoadAsync(streamId));
 	}
 
-	/// <summary>The other way: what this build writes is exactly the 65 bytes a newer one reads, its own later fields missing.</summary>
+	/// <summary>The record names its own versions: it is read by a build that finds no schema record in the store (a Force Resync in another tab took them).</summary>
 	[Test]
-	public async Task A_state_is_written_as_a_newer_build_reads_it()
+	public async Task A_state_is_read_without_the_logs_schema_records()
 	{
 		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
 		var streamId = Guid.NewGuid();
-		await new BlobReplicationStateStore(tab).SaveAsync(streamId, CreateKnownState());
-		var stored = await tab.ReadMetadataAsync($".replication/{streamId:N}");
-		await Assert.That(Convert.ToHexString(stored!).ToLowerInvariant()).IsEqualTo(KnownRecord);
+		await OpenStates(tab).SaveAsync(streamId, CreateKnownState());
+		await Assert.That(await tab.ReadSchemaAsync(1)).IsNull();
+		await ExpectKnownStateAsync(await OpenStates(tab).LoadAsync(streamId));
 	}
 
-	/// <summary>An empty or short record, or one of another version, is no state: the run resumes without it, and the next save replaces it.</summary>
+	/// <summary>A state a newer build wrote (its version is unknown here), or a damaged one, is no state: the run resumes without it, and the next save replaces it.</summary>
 	[Test]
-	[Arguments("")]
-	[Arguments("01")]
-	[Arguments("01111111112222333344445555555555")]
-	[Arguments("02" + "11111111222233334444555555555555" + "aaaaaaaabbbbccccddddeeeeeeeeeeee" + "01020304050607080910111213141516" + "f0e0d0c0b0a090807060504030201000")]
-	public async Task A_state_that_cannot_be_read_is_left_out(string record)
+	[Arguments("newer")]
+	[Arguments("cut")]
+	[Arguments("empty")]
+	public async Task A_state_that_cannot_be_read_is_left_out(string damage)
 	{
 		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
 		var streamId = Guid.NewGuid();
-		await tab.WriteMetadataAsync($".replication/{streamId:N}", Convert.FromHexString(record));
-		var states = new BlobReplicationStateStore(tab);
+		var states = OpenStates(tab);
+		await states.SaveAsync(streamId, CreateKnownState());
+		var path = $".replication/{streamId:N}";
+		var record = (await tab.ReadMetadataAsync(path))!;
+		if (damage == "newer")
+		{
+			var at = record.AsSpan(4); // after the inline mark, the count and the two bytes of map id -92: the version
+			System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(at, System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(at) + 1);
+			record = [.. record, .. new byte[16]];
+		}
+		else
+		{
+			record = damage == "cut" ? record[..20] : [];
+		}
+		await tab.WriteMetadataAsync(path, record);
 		await Assert.That(await states.LoadAsync(streamId)).IsNull();
 		await states.SaveAsync(streamId, CreateKnownState());
 		await ExpectKnownStateAsync(await states.LoadAsync(streamId));
+	}
+
+	/// <summary>The same store over a log that holds no blobs at all: the state is kept as it was saved, and is no event of the log.</summary>
+	[Test]
+	public async Task An_in_memory_log_keeps_the_state_too()
+	{
+		var services = new ServiceCollection();
+		services.AddAppendStorageInMemory<Event, (Guid, Guid)>(ev => (ev.StreamId, ev.SequenceId));
+		services.AddSingleton<IEventReplicationStateStore, MetadataReplicationStateStore>();
+		await using var provider = services.BuildServiceProvider();
+		var states = provider.GetRequiredService<IEventReplicationStateStore>();
+		var streamId = Guid.NewGuid();
+		await Assert.That(await states.LoadAsync(streamId)).IsNull();
+		var state = CreateKnownState();
+		await states.SaveAsync(streamId, state);
+		state.ServerWatermark = Guid.NewGuid(); // the replicator goes on
+		await ExpectKnownStateAsync(await states.LoadAsync(streamId));
+		await Assert.That(await states.LoadAsync(Guid.NewGuid())).IsNull();
+		var events = 0;
+		await foreach (var _ in provider.GetRequiredService<IAppendStorage<Event, (Guid, Guid)>>().GetAllAsync())
+		{
+			events++;
+		}
+		await Assert.That(events).IsEqualTo(0);
 	}
 
 	/// <summary>Saves that queue behind a write are written once, as the newest: what is read back is the last state saved.</summary>
@@ -123,7 +165,7 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 	public async Task Saves_made_at_once_leave_the_newest_state()
 	{
 		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
-		var states = new BlobReplicationStateStore(tab);
+		var states = OpenStates(tab);
 		var streamId = Guid.NewGuid();
 		var marks = Enumerable.Range(0, 20).Select(_ => Guid.CreateVersion7()).ToList();
 		var state = new EventReplicationState();
@@ -149,7 +191,7 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 		await master.Started;
 		var store = new SharedBrowserLogTests.SharedTailStore();
 		var client = await StartClientAsync(master, streamId, store.OpenTab());
-		var rival = new BlobReplicationStateStore(store.OpenTab());
+		var rival = OpenStates(store.OpenTab());
 		var received = 0;
 		Replication(client).EventsReceived += () => Interlocked.Increment(ref received);
 		var settled = new System.Collections.Concurrent.ConcurrentDictionary<Guid, EventVerdict>();
@@ -186,7 +228,7 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 	public async Task Saves_of_one_tab_do_not_overlap()
 	{
 		var store = new SharedBrowserLogTests.SharedTailStore();
-		var states = new BlobReplicationStateStore(store.OpenTab());
+		var states = OpenStates(store.OpenTab());
 		var streamId = Guid.NewGuid();
 		store.BeforeNextWrite = () => Task.Delay(200);
 		var first = new EventReplicationState { ServerWatermark = Guid.CreateVersion7(), };
@@ -205,8 +247,8 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 	public async Task A_refused_write_is_written_by_the_save_queued_behind_it()
 	{
 		var store = new SharedBrowserLogTests.SharedTailStore();
-		var states = new BlobReplicationStateStore(store.OpenTab());
-		var other = new BlobReplicationStateStore(store.OpenTab());
+		var states = OpenStates(store.OpenTab());
+		var other = OpenStates(store.OpenTab());
 		var streamId = Guid.NewGuid();
 		store.BeforeNextWrite = async () =>
 		{
@@ -228,7 +270,7 @@ internal class BlobReplicationStateSyncronizationTests : BaseTest
 		var node = new SynqraTestNode(streamId, builder =>
 		{
 			builder.Services.Replace(ServiceDescriptor.Singleton<IAppendStorage<Event, (Guid Stream, Guid Sequence)>>(sp => new BlobEventStorage(tab, sp.GetRequiredService<ISbxSerializerFactory>())));
-			builder.Services.Replace(ServiceDescriptor.Singleton<IEventReplicationStateStore>(new BlobReplicationStateStore(tab)));
+			builder.Services.Replace(ServiceDescriptor.Singleton<IEventReplicationStateStore>(sp => new MetadataReplicationStateStore((IMetadataStorage)sp.GetRequiredService<IAppendStorage<Event, (Guid Stream, Guid Sequence)>>())));
 		})
 		{
 			Port = master.Port,
