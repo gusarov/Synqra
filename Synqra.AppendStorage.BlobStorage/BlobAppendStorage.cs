@@ -39,6 +39,7 @@ public class BlobAppendStorage<T, TKey> : IAppendStorage<T, TKey>, IClearableApp
 	private readonly ISbxSerializer _deserializer;
 	// Null for a serializer other than SbxSerializer: its records stay unframed, as they always were.
 	private readonly SbxFrames? _frames;
+	private protected SbxFrames? Frames => _frames;
 	// Whether schema records are kept as the blob storage's metadata: records are then pointer frames.
 	private readonly bool _keepsSchemaRecords;
 	private readonly SemaphoreSlim _schemasGate = new SemaphoreSlim(1, 1);

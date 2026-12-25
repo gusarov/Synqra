@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Synqra.BinarySerializer;
 using Synqra.BlobStorage;
 
@@ -11,8 +12,9 @@ namespace Synqra.AppendStorage.BlobStorage;
 /// <see cref="Event.EventId"/>, checked and written in one transaction. Tabs sharing the store then agree on one arrival
 /// order and keep one copy of each event without talking to each other. Over any other blob store it appends as the base.
 /// </summary>
-public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage
+public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, IMetadataStorage
 {
+	readonly IBlobStorage<(Guid Stream, Guid Sequence)> _blobStorage;
 	readonly ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>? _tailAppend;
 	readonly IUniqueTagIndex? _tags;
 	readonly IPeerAppendBlobStorage? _peers;
@@ -21,6 +23,7 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 	public BlobEventStorage(IBlobStorage<(Guid Stream, Guid Sequence)> blobStorage, ISbxSerializerFactory serializerFactory, JsonSerializerOptions? jsonMirrorOptions = null)
 		: base(blobStorage, serializerFactory, ev => (ev.StreamId, ev.SequenceId), jsonMirrorOptions, keepSchemaRecords: true) // schema records are the store's metadata: under the empty stream, before every event, in no stream
 	{
+		_blobStorage = blobStorage;
 		_tailAppend = blobStorage as ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>;
 		_tags = _tailAppend as IUniqueTagIndex;
 		_peers = blobStorage as IPeerAppendBlobStorage;
@@ -170,6 +173,37 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 		}
 		return last;
 	}
+
+	// Metadata goes in inline frames: each names its own versions, so it is read whatever becomes of the log's schema records.
+	public async ValueTask<T?> ReadMetadataAsync<T>(string path, CancellationToken cancellationToken = default)
+		where T : class
+	{
+		T? value = null;
+		var frames = RequireFrames();
+		var stored = await _blobStorage.ReadMetadataAsync(path, cancellationToken);
+		if (stored is not null)
+		{
+			try
+			{
+				value = await frames.ReadAsync<T>(stored, path, cancellationToken);
+			}
+			catch (SbxDeserializationException ex)
+			{
+				// Tolerable: metadata is what its owner can do without (IMetadataStorage), and the next write replaces it.
+				EmergencyLog.Default.LogWarning(ex, $"event storage: the metadata record {path} cannot be read by this build; going on without it.");
+			}
+		}
+		return value;
+	}
+
+	public async ValueTask WriteMetadataAsync<T>(string path, T value, CancellationToken cancellationToken = default)
+		where T : class
+	{
+		await _blobStorage.WriteMetadataAsync(path, RequireFrames().WriteInlineFrame(value), cancellationToken);
+	}
+
+	SbxFrames RequireFrames()
+		=> Frames ?? throw new NotSupportedException("Metadata records need SbxSerializer: another serializer's records do not name the versions they were written with.");
 
 	async Task<Guid> ScanLastSequenceAsync(Guid streamId, CancellationToken cancellationToken)
 	{

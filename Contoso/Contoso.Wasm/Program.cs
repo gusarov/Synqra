@@ -5,7 +5,6 @@ using Contoso.Projection.InMemory;
 using Microsoft.AspNetCore.Components.WebAssembly.Hosting;
 using Microsoft.Extensions.DependencyInjection;
 using Synqra;
-using Synqra.Replication.BlobStorage;
 using Synqra.AppendStorage.BlobStorage.IndexedDb;
 using Synqra.BinarySerializer;
 using Synqra.Projection.InMemory;
@@ -26,7 +25,7 @@ if (seedingStream.TracesStages)
 if (seedingStream.IsSelected)
 {
 	builder.Services.AddEventStorageBlobIndexedDb(builder.Configuration, seedingStream.StoreName); // the browser event log Quotaly runs, one store per stream
-	builder.Services.AddSingleton<IEventReplicationStateStore, BlobReplicationStateStore>(); // its cursors, a record of the same IndexedDB store
+	builder.Services.AddSingleton<IEventReplicationStateStore, MetadataReplicationStateStore>(); // its cursors, a record of the same IndexedDB store
 }
 else
 {

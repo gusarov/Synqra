@@ -1,6 +1,7 @@
 ﻿using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
+using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 
 namespace Synqra.AppendStorage.InMemory;
@@ -21,15 +22,17 @@ public static class InMemoryAppendStorageExtensions
 	{
 		services.TryAddKeyedSingleton<Func<T, TKey>>("Synqra.AppendStorage.InMemory", getKey);
 		services.TryAddSingleton<IAppendStorage<T, TKey>, InMemoryAppendStorage<T, TKey>>();
+		services.TryAddSingleton<IMetadataStorage>(sp => (IMetadataStorage)sp.GetRequiredService<IAppendStorage<T, TKey>>()); // the first storage registered keeps it
 		return services;
 	}
 
-	private class InMemoryAppendStorage<T, TKey> : IAppendStorage<T, TKey>
+	private class InMemoryAppendStorage<T, TKey> : IAppendStorage<T, TKey>, IMetadataStorage
 		where T : class
 		where TKey : notnull, IComparable<TKey>
 	{
 		private readonly Func<T, TKey> _getKey;
 		private readonly SortedDictionary<TKey, T> _data;
+		private readonly ConcurrentDictionary<string, object> _metadata = new();
 
 		public InMemoryAppendStorage([FromKeyedServices("Synqra.AppendStorage.InMemory")] Func<T, TKey> getKey)
 		{
@@ -77,6 +80,19 @@ public static class InMemoryAppendStorageExtensions
 		public Task<T> GetAsync(TKey key, CancellationToken cancellationToken = default)
 		{
 			return Task.FromResult(_data[key]);
+		}
+
+		public ValueTask<TValue?> ReadMetadataAsync<TValue>(string path, CancellationToken cancellationToken = default)
+			where TValue : class
+		{
+			return ValueTask.FromResult(_metadata.TryGetValue(path, out var value) ? (TValue?)value : null);
+		}
+
+		public ValueTask WriteMetadataAsync<TValue>(string path, TValue value, CancellationToken cancellationToken = default)
+			where TValue : class
+		{
+			_metadata[path] = value;
+			return ValueTask.CompletedTask;
 		}
 	}
 }
