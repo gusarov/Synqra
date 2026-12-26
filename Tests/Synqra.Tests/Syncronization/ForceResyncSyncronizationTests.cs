@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Synqra.AppendStorage;
 using Synqra.BinarySerializer;
 using Synqra.Tests.SampleModels.Syncronization;
@@ -60,6 +61,144 @@ internal class ForceResyncSyncronizationTests : BaseTest
 
 		await Assert.That(refusal).IsSameReferenceAs(remembered.Refusal);
 		await Assert.That(log.Count).IsEqualTo(held);
+		await client.Host.StopAsync();
+	}
+
+	/// <summary>After a refused try the page goes on syncing, its cursors are saved again, and the next try wipes and loses no edit.</summary>
+	[Test]
+	public async Task A_refused_force_resync_leaves_the_run_going_and_can_be_tried_again()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		var replication = client.Host.Services.GetRequiredService<IEventReplicationService>();
+		remembered.Refuses = true;
+		await Assert.ThrowsAsync<IOException>(async () => await replication.ClearLocalStorageAsync());
+		remembered.Refuses = false;
+
+		var held = await ReadIdsAsync(log);
+		client.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "written while it is tried again" });
+		await WaitUntilAsync(() => Task.FromResult(log.Count > held.Count), "the write is in the local log");
+		var written = (await ReadIdsAsync(log)).Except(held).ToArray();
+		nodeMaster.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "from another device" });
+		await WaitUntilAsync(async () => (await ReadIdsAsync(nodeMaster.Events)).SetEquals(await ReadIdsAsync(log)), "both writes are exchanged");
+		await WaitUntilAsync(() => Task.FromResult(remembered.Saved!.ServerWatermark == replication.ServerWatermark && remembered.Saved.LastEventIdFromMe != default), "the cursors are saved again");
+		await Assert.That(client.StoreContext.IsOnline()).IsTrue();
+
+		await WaitUntilAsync(async () =>
+		{
+			try
+			{
+				await replication.ClearLocalStorageAsync();
+			}
+			catch (InvalidOperationException ex)
+			{
+				EmergencyLog.Default.LogInformation(ex, "tried again: the write is not answered yet");
+			}
+			return log.Count == 0;
+		}, "a later try wipes the log");
+		await Assert.That(remembered.Saved!.ServerWatermark).IsEqualTo(default(Guid));
+		await Assert.That((await ReadIdsAsync(nodeMaster.Events)).IsSupersetOf(written)).IsTrue().Because("the master holds the write");
+		await client.Host.StopAsync();
+	}
+
+	/// <summary>The server is gone and the user writes on after a refused try: the next try, whose save lands, does not wipe the write.</summary>
+	[Test]
+	public async Task A_later_try_does_not_wipe_an_edit_the_server_has_not_answered()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		var replication = client.Host.Services.GetRequiredService<IEventReplicationService>();
+		remembered.Refuses = true;
+		await Assert.ThrowsAsync<IOException>(async () => await replication.ClearLocalStorageAsync());
+		remembered.Refuses = false;
+		await nodeMaster.Host.StopAsync();
+		await WaitUntilAsync(() => Task.FromResult(!client.StoreContext.IsOnline()), "the client is offline");
+		var held = log.Count;
+		client.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "written offline" });
+		await WaitUntilAsync(() => Task.FromResult(log.Count > held), "the write is in the local log");
+		var written = log.Count;
+		await Task.Delay(300); // the write's own notice to the replicator follows its append
+
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await replication.ClearLocalStorageAsync());
+
+		await Assert.That(log.Count).IsEqualTo(written);
+		await client.Host.StopAsync();
+	}
+
+	/// <summary>The server refused the edit for good: that is an answer too, so it does not hold a later try back.</summary>
+	[Test]
+	public async Task An_edit_the_server_refused_does_not_hold_a_later_try_back()
+	{
+		var streamId = Guid.NewGuid();
+		var guard = new SwitchedGuard();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId, guard);
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		var replication = client.Host.Services.GetRequiredService<IEventReplicationService>();
+		remembered.Refuses = true;
+		await Assert.ThrowsAsync<IOException>(async () => await replication.ClearLocalStorageAsync());
+		remembered.Refuses = false;
+		guard.Refuses = true;
+		var held = log.Count;
+		var refusals = 0;
+		replication.EventSettled += verdict => Interlocked.Increment(ref refusals);
+		client.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "refused by the server" });
+		await WaitUntilAsync(() => Task.FromResult(log.Count > held && refusals == log.Count - held), "every event of the write is answered");
+		await Task.Delay(300); // the write's own notice to the replicator may follow the answer
+
+		await replication.ClearLocalStorageAsync();
+
+		await Assert.That(log.Count).IsEqualTo(0);
+		await client.Host.StopAsync();
+	}
+
+	/// <summary>The run goes on during the wipe: what arrives then moves no saved cursor, which would outlive the log.</summary>
+	[Test]
+	public async Task No_cursor_is_saved_while_the_log_is_wiped()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		log.Cleared = async () =>
+		{
+			nodeMaster.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "arrives during the wipe" });
+			await WaitUntilAsync(() => Task.FromResult(log.Count > 0), "it arrives");
+			await Task.Delay(300); // its cursor would be saved by now
+		};
+
+		await client.Host.Services.GetRequiredService<IEventReplicationService>().ClearLocalStorageAsync();
+
+		await Assert.That(remembered.Saved!.ServerWatermark).IsEqualTo(default(Guid));
+		await client.Host.StopAsync();
+	}
+
+	/// <summary>The log's own wipe fails: the page goes on syncing, and the next try wipes.</summary>
+	[Test]
+	public async Task A_failed_wipe_leaves_the_run_going_and_can_be_tried_again()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
+		var log = new ClearableLog { Clearing = () => throw new IOException("the wipe failed"), };
+		var remembered = new RememberingStateStore();
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		var replication = client.Host.Services.GetRequiredService<IEventReplicationService>();
+		await Assert.ThrowsAsync<IOException>(async () => await replication.ClearLocalStorageAsync());
+
+		nodeMaster.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "from another device" });
+		await WaitUntilAsync(async () => (await ReadIdsAsync(nodeMaster.Events)).SetEquals(await ReadIdsAsync(log)), "the client takes it");
+		log.Clearing = null;
+		await replication.ClearLocalStorageAsync();
+
+		await Assert.That(log.Count).IsEqualTo(0);
 		await client.Host.StopAsync();
 	}
 
@@ -172,9 +311,15 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		await client.Host.StopAsync();
 	}
 
-	async Task<SynqraTestNode> StartMasterWithItemsAsync(Guid streamId)
+	async Task<SynqraTestNode> StartMasterWithItemsAsync(Guid streamId, IInboundEventGuard? guard = null)
 	{
-		var master = new SynqraTestNode(streamId, builder => { }, masterHost: true, useRealEndpoint: true);
+		var master = new SynqraTestNode(streamId, builder =>
+		{
+			if (guard is not null)
+			{
+				builder.Services.AddSingleton(guard);
+			}
+		}, masterHost: true, useRealEndpoint: true);
 		await master.Started;
 		for (var i = 0; i < 4; i++)
 		{
@@ -310,6 +455,14 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		}
 	}
 
+	/// <summary>Refuses every event of a peer once switched on.</summary>
+	sealed class SwitchedGuard : IInboundEventGuard
+	{
+		public bool Refuses { get; set; }
+
+		public ValueTask<string?> RefuseAsync(Event ev, CancellationToken cancellationToken = default) => ValueTask.FromResult(Refuses ? "refused" : null);
+	}
+
 	/// <summary>The host's state store, in memory: what a client saved is what its next run loads.</summary>
 	sealed class RememberingStateStore : IEventReplicationStateStore
 	{
@@ -377,14 +530,20 @@ internal class ForceResyncSyncronizationTests : BaseTest
 
 		public Action? Clearing { get; set; }
 
-		public Task ClearAllAsync(CancellationToken cancellationToken = default)
+		/// <summary>Runs once the events are gone, before the wipe returns.</summary>
+		public Func<Task>? Cleared { get; set; }
+
+		public async Task ClearAllAsync(CancellationToken cancellationToken = default)
 		{
 			Clearing?.Invoke();
 			lock (Events)
 			{
 				Events.Clear();
 			}
-			return Task.CompletedTask;
+			if (Cleared is not null)
+			{
+				await Cleared();
+			}
 		}
 	}
 
