@@ -181,6 +181,88 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		await client.Host.StopAsync();
 	}
 
+	/// <summary>A save of the run is still under way when the resync starts, in a store that does not order its saves: it does not land last.</summary>
+	[Test]
+	public async Task A_save_under_way_does_not_put_the_old_cursors_back()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		var underWay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		remembered.Saving = async state =>
+		{
+			if (state.ServerWatermark != default)
+			{
+				underWay.TrySetResult();
+				await release.Task;
+			}
+		};
+		nodeMaster.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "its cursor is being saved" });
+		await underWay.Task.WaitAsync(TimeSpan.FromMilliseconds(PropagationTimeoutMs));
+
+		var resync = client.Host.Services.GetRequiredService<IEventReplicationService>().ClearLocalStorageAsync();
+		await Task.Delay(300); // a resync that does not wait for the save is over by now
+		release.SetResult();
+		await resync;
+		await Task.Delay(300); // the late save, if any
+
+		await Assert.That(log.Count).IsEqualTo(0);
+		await Assert.That(remembered.Saved!.ServerWatermark).IsEqualTo(default(Guid));
+		await client.Host.StopAsync();
+	}
+
+	/// <summary>An event arrives and one is written here while the cursors are being cleared: the next run holds the first, and the second is not wiped.</summary>
+	[Test]
+	public async Task Nothing_is_lost_that_comes_while_the_cursors_are_cleared()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		var replication = client.Host.Services.GetRequiredService<IEventReplicationService>();
+		var written = new HashSet<Guid>();
+		remembered.Saving = async state =>
+		{
+			if (state.ServerWatermark == default)
+			{
+				remembered.Saving = null;
+				var before = log.Count;
+				nodeMaster.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "from another device" });
+				await WaitUntilAsync(() => Task.FromResult(log.Count > before), "it arrives");
+				before = log.Count;
+				var known = await ReadIdsAsync(log);
+				client.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "written here" });
+				await WaitUntilAsync(() => Task.FromResult(log.Count > before), "the write is in the local log");
+				written.UnionWith((await ReadIdsAsync(log)).Except(known));
+			}
+		};
+
+		await WaitUntilAsync(async () =>
+		{
+			try
+			{
+				await replication.ClearLocalStorageAsync();
+			}
+			catch (InvalidOperationException ex)
+			{
+				EmergencyLog.Default.LogInformation(ex, "tried again: the write is not answered yet");
+			}
+			return log.Count == 0;
+		}, "the resync wipes the log");
+		await Assert.That(remembered.Saved!.ServerWatermark).IsEqualTo(default(Guid));
+		var held = await ReadIdsAsync(nodeMaster.Events);
+		await Assert.That(written).IsNotEmpty();
+		await Assert.That(held.IsSupersetOf(written)).IsTrue().Because("the write reached the master before the wipe");
+
+		client = await RestartClientAsync(client, nodeMaster, streamId, log, remembered);
+		await WaitUntilAsync(async () => (await ReadIdsAsync(log)).SetEquals(held), "the next run holds everything");
+		await client.Host.StopAsync();
+	}
+
 	/// <summary>The log's own wipe fails: the page goes on syncing, and the next try wipes.</summary>
 	[Test]
 	public async Task A_failed_wipe_leaves_the_run_going_and_can_be_tried_again()
@@ -475,17 +557,24 @@ internal class ForceResyncSyncronizationTests : BaseTest
 
 		public IOException Refusal { get; } = new("the key is taken");
 
+		/// <summary>Runs before each save takes effect; the store neither orders its saves nor minds a cancellation.</summary>
+		public Func<EventReplicationState, Task>? Saving { get; set; }
+
 		public Task<EventReplicationState?> LoadAsync(Guid streamId, CancellationToken cancellationToken = default) => Task.FromResult(Saved is null ? null : Copy(Saved));
 
-		public Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
+		public async Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
 		{
 			if (Refuses)
 			{
 				Refused++;
 				throw Refusal;
 			}
-			Saved = Copy(state);
-			return Task.CompletedTask;
+			var copy = Copy(state);
+			if (Saving is { } saving)
+			{
+				await saving(copy);
+			}
+			Saved = copy;
 		}
 
 		EventReplicationState Copy(EventReplicationState state) => new() { MyNodeId = state.MyNodeId, LastEventIdFromMe = state.LastEventIdFromMe, ServerWatermark = state.ServerWatermark };

@@ -283,10 +283,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	// Set by a Force Resync: this run has ended, and nothing it receives or sends is stored any more.
 	volatile bool _ended;
 
-	// One Force Resync at a time: the first to fail would let go of the saves the second holds back.
-	readonly SemaphoreSlim _resync = new SemaphoreSlim(1, 1);
-	// Set while a Force Resync runs: a cursor saved between its two steps would outlive the log.
-	volatile bool _savesHeld;
+	// Held by a save of this run, and by a Force Resync from before it clears the cursors until the log is wiped: a save that lands
+	// in between, or late, would put cursors over the emptied log.
+	readonly SemaphoreSlim _saves = new SemaphoreSlim(1, 1);
 	// Set by the first Force Resync asked for: from then on the edits made here are noted until the master answers them.
 	volatile bool _resyncAsked;
 	// Own events since then: a later try must not wipe one the master has not answered. Under _skipSet.
@@ -296,9 +295,17 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	async Task SaveStateAsync()
 	{
-		if (!_ended && !_savesHeld)
+		await _saves.WaitAsync();
+		try
 		{
-			await TrySaveStateAsync(_cts.Token);
+			if (!_ended)
+			{
+				await TrySaveStateAsync(_cts.Token);
+			}
+		}
+		finally
+		{
+			_saves.Release();
 		}
 	}
 
@@ -1593,13 +1600,12 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// </remarks>
 	public async Task ClearLocalStorageAsync()
 	{
-		await _resync.WaitAsync();
+		await _saves.WaitAsync();
 		try
 		{
 			if (!_ended) // done already: what the log holds since is the user's own
 			{
 				_resyncAsked = true;
-				_savesHeld = true;
 				ThrowIfEditsAwaitAnswer();
 				if (_stateStore is not null)
 				{
@@ -1614,8 +1620,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 		finally
 		{
-			_savesHeld = false;
-			_resync.Release();
+			_saves.Release();
 		}
 	}
 
