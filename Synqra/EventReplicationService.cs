@@ -283,9 +283,20 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	// Set by a Force Resync: this run has ended, and nothing it receives or sends is stored any more.
 	volatile bool _ended;
 
+	// One Force Resync at a time: the first to fail would let go of the saves the second holds back.
+	readonly SemaphoreSlim _resync = new SemaphoreSlim(1, 1);
+	// Set while a Force Resync runs: a cursor saved between its two steps would outlive the log.
+	volatile bool _savesHeld;
+	// Set by the first Force Resync asked for: from then on the edits made here are noted until the master answers them.
+	volatile bool _resyncAsked;
+	// Own events since then: a later try must not wipe one the master has not answered. Under _skipSet.
+	readonly HashSet<Guid> _editsSinceResync = new HashSet<Guid>();
+	// Own events the master answered this run, taken or refused. An answer may come before Trigger notes the edit. Under _skipSet.
+	readonly HashSet<Guid> _answered = new HashSet<Guid>();
+
 	async Task SaveStateAsync()
 	{
-		if (!_ended)
+		if (!_ended && !_savesHeld)
 		{
 			await TrySaveStateAsync(_cts.Token);
 		}
@@ -425,7 +436,12 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			await ClearSavedCursorsAsync();
 			if (!_cts.IsCancellationRequested) // the run ended, perhaps before the cursors were cleared: the next one tries again
 			{
-				await WipeLocalAsync();
+				lock (_skipSet)
+				{
+					_skipSet.Clear();
+					_skipList.Clear();
+				}
+				await WipeLogAsync();
 			}
 		}
 
@@ -896,7 +912,17 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	}
 	*/
 
-	public void Trigger(Command command, IReadOnlyList<Event> events) => Wake();
+	public void Trigger(Command command, IReadOnlyList<Event> events)
+	{
+		if (_resyncAsked)
+		{
+			lock (_skipSet)
+			{
+				_editsSinceResync.UnionWith(events.Where(ev => _config.StreamId is not Guid only || ev.StreamId == only).Select(ev => ev.EventId)); // another stream's are never sent
+			}
+		}
+		Wake();
+	}
 
 	/// <summary>
 	/// Checks the master's HELLO reply (docs/replication-version.md): whether this run may read its frames and send it its own.
@@ -1178,6 +1204,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		lock (_skipSet)
 		{
 			_awaitingAt.Remove(eventId, out sequence);
+			_answered.Add(eventId);
 		}
 		_eventReplicationState.LastEventIdFromMe = eventId;
 		_eventReplicationState.LastSequenceFromMe = sequence; // empty for an answer this run did not send: the next connection walks the log
@@ -1560,43 +1587,55 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	/// <inheritdoc />
 	/// <remarks>
-	/// The run ends first: a frame received or a send loop pass after the wipe persisted a server watermark again, so the
-	/// reload resumed near the tail instead of replaying the stream, and a hole in the log was never filled (WI 487).
-	/// The kept cursors go before the log: over a log that was wiped, or filled again since, they skip what it no longer holds, while a
-	/// full log without cursors costs a resend.
+	/// The saved cursors go before the log: over a log that was wiped, or filled again since, they skip what it no longer holds, while a
+	/// full log without cursors costs a resend. No cursor is saved between the two steps, nor after them: the run ends (WI 487).
+	/// Until the log is wiped the run goes on as before, so a refused try leaves a page that syncs, and the next try starts over.
 	/// </remarks>
 	public async Task ClearLocalStorageAsync()
 	{
-		_ended = true;
-		_cts.Cancel();
-		Wake();
-		if (_stateStore is not null)
+		await _resync.WaitAsync();
+		try
 		{
-			await _stateStore.SaveAsync(StreamKey, new EventReplicationState { MyNodeId = _eventReplicationState.MyNodeId }, CancellationToken.None);
+			if (!_ended) // done already: what the log holds since is the user's own
+			{
+				_resyncAsked = true;
+				_savesHeld = true;
+				ThrowIfEditsAwaitAnswer();
+				if (_stateStore is not null)
+				{
+					await _stateStore.SaveAsync(StreamKey, new EventReplicationState { MyNodeId = _eventReplicationState.MyNodeId }, CancellationToken.None);
+				}
+				ThrowIfEditsAwaitAnswer(); // made during the save
+				await WipeLogAsync();
+				_ended = true;
+				_cts.Cancel();
+				Wake();
+			}
 		}
-		await WipeLocalAsync();
+		finally
+		{
+			_savesHeld = false;
+			_resync.Release();
+		}
 	}
 
-	/// <summary>Empties the local log, the dedup and the cursors in memory; the caller has cleared the saved cursors first.</summary>
-	async Task WipeLocalAsync()
+	/// <summary>Edits made since the first try of a Force Resync are only here until the master answers: the try fails, and a later one wipes.</summary>
+	void ThrowIfEditsAwaitAnswer()
 	{
+		int waiting;
 		lock (_skipSet)
 		{
-			_skipSet.Clear();
-			_skipList.Clear();
+			waiting = _editsSinceResync.Count(id => !_answered.Contains(id) && !_heldByMaster.Contains(id)); // sent back, it holds it
 		}
-		_eventReplicationState.ServerWatermark = default;
-		_eventReplicationState.LastEventIdFromMe = default;
-		_eventReplicationState.LastSequenceFromMe = default;
-		lock (_skipSet)
+		if (waiting > 0)
 		{
-			_heldByMaster.Clear();
-			_awaitingVerdict.Clear();
-			_awaitingAt.Clear();
+			throw new InvalidOperationException($"The local log was not wiped: the server has not answered {waiting} events written here since the resync was first asked for.");
 		}
-		_lastSentEventId = default;
-		_lastSentSequence = default;
-		_lastSentStream = default;
+	}
+
+	/// <summary>Empties the local log; the caller has cleared the saved cursors first.</summary>
+	async Task WipeLogAsync()
+	{
 		if (_storage is IClearableAppendStorage clearable)
 		{
 			await clearable.ClearAllAsync();

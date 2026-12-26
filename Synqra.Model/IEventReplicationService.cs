@@ -112,8 +112,10 @@ public interface IEventReplicationService
 	/// <summary>
 	/// Wipes this client's local durable event log and its replication cursors, and ends this run: nothing it receives or
 	/// sends afterwards is stored, so the next start replays the whole stream into an empty log. A log whose storage cannot
-	/// be wiped throws (see <see cref="Synqra.AppendStorage.IClearableAppendStorage"/>). A state store that refuses to clear the
-	/// cursors throws its own exception with the log intact; the run has ended all the same, so call again or reload. Does not reload anything: this is
+	/// be wiped throws (see <see cref="Synqra.AppendStorage.IClearableAppendStorage"/>).
+	/// The cursors go first: when their store refuses, its own exception is thrown and nothing is wiped. The run then goes on as
+	/// before, and the call can be tried again; a later try also throws, wiping nothing, while the server has not answered an edit
+	/// made here since the first one. Does not reload anything: this is
 	/// Synqra core and has no Blazor dependency, so a caller (e.g. a "Force Resync" button) reloads the app afterward.
 	/// </summary>
 	Task ClearLocalStorageAsync();
