@@ -150,6 +150,28 @@ public class SharedBrowserLogTests : TestsStateManagement
 	}
 
 	[Test]
+	[Arguments(false)]
+	[Arguments(true)] // IndexedDB's clearStore takes the metadata records with the events
+	public async Task Should_leave_cursors_of_the_new_log_in_the_state_kept_beside_it(bool clearTakesMetadata)
+	{
+		var streamId = Guid.NewGuid();
+		var storage = new BlobEventStorage(new SharedTailStore { ClearTakesMetadata = clearTakesMetadata, }.OpenTab(), ServiceProvider.GetRequiredService<ISbxSerializerFactory>());
+		var log = new ClientEventLog(storage, new EventSequencer(Options.Create(new EventSequencerOptions())));
+		var last = await AppendNodesAsync(log, streamId, 3);
+		var kept = new MetadataReplicationStateStore(storage); // the state as a record of the log's own storage, as a browser keeps it
+		var node = Guid.NewGuid();
+		await kept.SaveAsync(streamId, new EventReplicationState { MyNodeId = node, LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, ServerWatermark = Guid.CreateVersion7(), });
+		using var replication = CreateReplication(log, streamId, kept, startFreshAfter: 2);
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsTrue();
+
+		var state = await kept.LoadAsync(streamId);
+		await Assert.That(state).IsNotNull().Because("the clear must not take the cursors of the new log with it");
+		await Assert.That((state!.LastSequenceFromMe, state.LastEventIdFromMe, state.ServerWatermark)).IsEqualTo((default(Guid), default(Guid), default(Guid))).Because("no cursor of the old log survives: the next HELLO asks for the snapshot");
+		await Assert.That(state.MyNodeId).IsEqualTo(node);
+	}
+
+	[Test]
 	public async Task Should_keep_a_long_log_holding_an_event_the_master_has_not_acknowledged()
 	{
 		var streamId = Guid.NewGuid();
@@ -382,11 +404,14 @@ public class SharedBrowserLogTests : TestsStateManagement
 		/// A Force Resync's wipe: every event record and tag goes, for every tab. IndexedDB's clearStore takes the schema records too, and
 		/// what another open tab writes next then cannot be read back (TODO.md): kept here, so a test of the fold does not depend on it.
 		/// </summary>
+		/// <summary>Whether <see cref="ClearAllAsync"/> takes the metadata records too, as IndexedDB's clearStore does.</summary>
+		public bool ClearTakesMetadata { get; init; }
+
 		public Task ClearAllAsync()
 		{
 			lock (_blobs)
 			{
-				foreach (var key in _blobs.Keys.Where(x => x.Stream != SynqraGuids.SynqraMetadataPartitionId).ToList())
+				foreach (var key in _blobs.Keys.Where(x => ClearTakesMetadata || x.Stream != SynqraGuids.SynqraMetadataPartitionId).ToList())
 				{
 					_blobs.Remove(key);
 				}
