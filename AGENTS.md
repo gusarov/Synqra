@@ -190,7 +190,7 @@ flow. A method that computes a value has one `return`, at the end, of a variable
 long branch into its own well-named method rather than flattening it with guard returns.
 
 ### Code rules as tests
-- **An enum never gives 0 a meaning**: start the members from 1, or make `None`/`Unknown` = 0 the first member. Never renumber an existing enum (values are stored or sent).
+- **An enum never gives 0 a meaning**: start the members from 1, or make `None`/`Unknown` = 0 the first member. Never renumber an existing enum (values are stored or sent). An enum that copies a Windows API type keeps its 0 only with `// Mirrors Win32 <API type>; 0 is <API constant>.` right above it.
 - **Core and abstraction layers are puristic** (`Synqra`, `Synqra.Model`, every `*.Abstractions`): generic types or ref structs; no serializer assumed (not JSON, not SBX), no browser/JS interop, no storage driver, by reference or public signature. Such code lives in adapter projects.
 - `Tests/Synqra.CodeRules.Tests` checks both in CI; its lists of older violations only shrink.
 
