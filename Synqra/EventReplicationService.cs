@@ -1645,8 +1645,12 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				var kept = await FindWhyKeptAsync(saved, shared, cancellationToken);
 				if (kept is null)
 				{
-					await _stateStore!.SaveAsync(StreamKey, new EventReplicationState { MyNodeId = saved!.MyNodeId }, cancellationToken); // first, as Force Resync: no old cursor survives the clear
+					// Saved on both sides of the clear: a storage whose clear takes its metadata loses the first, and a stop at any
+					// point leaves the new log's cursors or none, never the old log's.
+					var fresh = new EventReplicationState { MyNodeId = saved!.MyNodeId };
+					await _stateStore!.SaveAsync(StreamKey, fresh, cancellationToken);
 					await clearable.ClearAllAsync(cancellationToken);
+					await _stateStore.SaveAsync(StreamKey, fresh, cancellationToken);
 					cleared = true;
 				}
 				EmergencyLog.Default.Stage($"replication: the local log holds over {_config.StartFreshAfter} events: {kept ?? "cleared, this load takes the master's snapshot"}");
