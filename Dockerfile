@@ -66,6 +66,8 @@ RUN dotnet build Synqra.CodeGeneration -c $BUILD_CONFIGURATION --no-restore "-cl
 RUN dotnet build                       -c $BUILD_CONFIGURATION --no-restore "-clp:ErrorsOnly;NoSummary" -nologo -tl:off
 
 FROM build AS test
+# Owner rules (AGENTS.md "Code rules as tests"): seconds, so it runs first.
+RUN            dotnet test Tests/Synqra.CodeRules.Tests -c $BUILD_CONFIGURATION --no-restore --no-build
 RUN withmongo dotnet test Tests/Synqra.Tests             -c $BUILD_CONFIGURATION --no-restore --no-build -- --treenode-filter "/*/*/*[(Category!=Performance)&(CI!=false)]/*[(Category!=Performance)&(CI!=false)]"
 RUN            dotnet test Tests/Synqra.BinarySerializer.Tests -c $BUILD_CONFIGURATION --no-restore --no-build -- --treenode-filter "/*/*/*[(Category!=Performance)&(CI!=false)]/*[(Category!=Performance)&(CI!=false)]"
 
