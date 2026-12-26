@@ -9,5 +9,6 @@ public interface IEventReplicationStateStore
 {
 	Task<EventReplicationState?> LoadAsync(Guid streamId, CancellationToken cancellationToken = default);
 
+	/// <remarks>Saves of one stream take effect in the order they were called: a Force Resync clears the cursors while an earlier save may still be under way.</remarks>
 	Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default);
 }
