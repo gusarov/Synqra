@@ -113,6 +113,45 @@ internal class OutboundCursorSyncronizationTests : BaseTest
 	}
 
 	/// <summary>
+	/// A client whose every event the master acknowledged reads none of its log on the next connect. Counted, not timed: a browser
+	/// that lost the cursor's place walked its whole log (131,000 events, ~6 s) on every load, beside the page's own replay.
+	/// </summary>
+	[Test]
+	public async Task A_reconnect_with_everything_acknowledged_examines_no_event()
+	{
+		const int Written = 50;
+		var streamId = Guid.NewGuid();
+		var nodeMaster = new SynqraTestNode(streamId, builder => { }, masterHost: true, useRealEndpoint: true);
+		await nodeMaster.Started;
+		var remembered = new RecordingStateStore();
+		var nodeA = new SynqraTestNode(streamId, builder => builder.Services.AddSingleton<IEventReplicationStateStore>(remembered)) { Port = nodeMaster.Port, HelloKind = ReplicationHelloKind.SubscribeTo, };
+		await nodeA.Started;
+		await WaitForOnlineAsync(nodeA);
+		for (var i = 0; i < Written; i++)
+		{
+			nodeA.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = $"acknowledged {i}" });
+		}
+		var written = await EventIdsAsync(nodeA.Events);
+		await WaitUntilAsync(async () => (await EventIdsAsync(nodeMaster.Events)).IsSupersetOf(written), "the master holds every write");
+		var lastWritten = await nodeA.Events.GetAllAsync().LastAsync();
+		await WaitUntilAsync(() => Task.FromResult(remembered.Saved?.LastSequenceFromMe == lastWritten.SequenceId), "the cursor reaches the last write");
+		var logA = await EndRunAsync(nodeA);
+
+		var nodeB = new SynqraTestNode(streamId, builder =>
+		{
+			builder.Configuration[LogFileKey] = logA;
+			builder.Services.AddSingleton<IEventReplicationStateStore>(new RecordingStateStore(remembered.Saved));
+		}) { Port = nodeMaster.Port, HelloKind = ReplicationHelloKind.SubscribeTo, }; // names its stream, as a browser does: the loop reads from its place
+		await nodeB.Started;
+		await WaitForOnlineAsync(nodeB);
+		await Task.Delay(1000); // the send loop's pass on connect
+
+		var replication = nodeB.Host.Services.GetRequiredService<EventReplicationService>();
+		await Assert.That(replication.EventsExamined).IsEqualTo(0).Because($"everything in the log ({written.Count} events) was acknowledged");
+		await Assert.That(replication.FramesSent).IsEqualTo(0);
+	}
+
+	/// <summary>
 	/// An event the master's log already holds is acknowledged, not applied again: after a restart the master's in-memory
 	/// set is empty, and prod 2026-10-22 applied such re-offers to the projection, which refused them (a facet in a slot
 	/// already filled), so the client's cursor never moved and it offered them on every connect, forever.

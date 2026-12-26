@@ -134,6 +134,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>Event frames this run wrote to the server: a client never echoes what the master sent it.</summary>
 	public long FramesSent { get; private set; }
 
+	/// <summary>Local log events this run's send loop read to find what to offer: the work a connect costs, counted rather than timed.</summary>
+	public long EventsExamined { get; private set; }
+
 	/// <summary>Stream snapshots this run received and stored in the local log (plans/snapshot.md).</summary>
 	public long SnapshotsLoaded { get; private set; }
 
@@ -782,6 +785,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 						: _storage.GetAllAsync(from: default, _cts.Token);
 					await foreach (var ev in pending)
 					{
+						EventsExamined++;
 						if (!reached)
 						{
 							reached = ev.EventId == sent;
