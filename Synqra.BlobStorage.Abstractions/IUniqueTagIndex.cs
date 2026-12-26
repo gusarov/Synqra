@@ -1,4 +1,8 @@
+using System.Runtime.CompilerServices;
+
 namespace Synqra.BlobStorage;
+
+#pragma warning disable CS8424 // The EnumeratorCancellationAttribute will have no effect. It is still useful for tooling.
 
 /// <summary>
 /// Optional capability of a tail-append store (<see cref="ITailAppendBlobStorage{TKey}"/>): the unique tags it holds, read by
@@ -7,5 +11,5 @@ namespace Synqra.BlobStorage;
 /// </summary>
 public interface IUniqueTagIndex
 {
-	IAsyncEnumerable<string> EnumerateTagsAsync(CancellationToken cancellationToken = default);
+	IAsyncEnumerable<string> EnumerateTagsAsync([EnumeratorCancellation] CancellationToken cancellationToken = default);
 }

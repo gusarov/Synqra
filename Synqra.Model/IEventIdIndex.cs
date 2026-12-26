@@ -1,4 +1,8 @@
+using System.Runtime.CompilerServices;
+
 namespace Synqra;
+
+#pragma warning disable CS8424 // The EnumeratorCancellationAttribute will have no effect. It is still useful for tooling.
 
 /// <summary>
 /// The EventIds a log holds, in no particular order. A log that keeps them in an index (the browser's IndexedDB tags) answers
@@ -6,5 +10,5 @@ namespace Synqra;
 /// </summary>
 public interface IEventIdIndex
 {
-	IAsyncEnumerable<Guid> EnumerateEventIdsAsync(CancellationToken cancellationToken = default);
+	IAsyncEnumerable<Guid> EnumerateEventIdsAsync([EnumeratorCancellation] CancellationToken cancellationToken = default);
 }
