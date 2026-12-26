@@ -1,0 +1,3 @@
+<Project>
+  <!-- Stops MSBuild here: the consumer sees none of the repository's build settings, as an app on its own would not. -->
+</Project>

@@ -107,6 +107,11 @@ RUN withmongo sh -c '(dotnet bin/$BUILD_CONFIGURATION/net10.0/Contoso.WebHost.dl
  && dotnet test /src/Contoso/Contoso.Playwright -c $BUILD_CONFIGURATION --no-restore --no-build --filter "Category=Seeding|Category=Replication|Category=GuidV7|Category=LocalLog" \
  || (tail -n 200 /tmp/contoso.log; exit 1)'
 
+# An app that uses Synqra through these packages only (PackageConsumer/check.sh): restored into an empty folder, built once,
+# then run. A package that cannot restore, a generator that cannot load or any warning fails it.
+FROM pack AS consumer
+RUN sh PackageConsumer/check.sh /out
+
 FROM scratch AS art
 COPY --from=pack /out /
 
@@ -116,3 +121,4 @@ FROM scratch AS log
 COPY --from=test /src/global.json /stage/test/
 COPY --from=buildaot /src/global.json /stage/buildaot/
 COPY --from=browser /src/global.json /stage/browser/
+COPY --from=consumer /src/global.json /stage/consumer/
