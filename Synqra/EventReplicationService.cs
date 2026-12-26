@@ -268,8 +268,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	}
 
 	/// <summary>
-	/// Cursors kept over an emptied log (a Force Resync whose last save was refused): once the log holds one event again, the next run
-	/// would resume from them, past history it never took. So a refused save is tried again until it lands, and only then the run goes on.
+	/// Cursors kept over an emptied log (the browser dropped the log but not a state store apart from it) would let the next run resume
+	/// past history it never took, once the log holds one event again. So a refused save is tried again until it lands or the run ends.
 	/// </summary>
 	async Task ClearSavedCursorsAsync()
 	{
@@ -307,8 +307,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				{
 					throw;
 				}
-				// Tolerable: the kept state is older than this one, which costs a resend at most; the next save tries again. Cursors kept
-				// over an emptied log cost more than that: the next run clears them before it takes an event (LoadStateAsync).
+				// Tolerable: the kept state is older than this one, which costs a resend at most; the next save tries again. Where the
+				// log is about to be wiped, or is empty, older cursors cost events: those callers do not go on without the save.
 				saved = false;
 				EmergencyLog.Default.LogWarning(ex, $"EventReplicationService: the replication state of stream {StreamKey} was not saved; the kept one is older.");
 			}
@@ -422,7 +422,11 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		catch (Exception ex)
 		{
 			EmergencyLog.Default.LogWarning(ex, "EventReplicationService: local durable log failed to replay — clearing it and resyncing fresh from the server.");
-			await WipeLocalAsync();
+			await ClearSavedCursorsAsync();
+			if (!_cts.IsCancellationRequested) // the run ended, perhaps before the cursors were cleared: the next one tries again
+			{
+				await WipeLocalAsync();
+			}
 		}
 
 		bool logHoldsEvents;
@@ -1558,17 +1562,22 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <remarks>
 	/// The run ends first: a frame received or a send loop pass after the wipe persisted a server watermark again, so the
 	/// reload resumed near the tail instead of replaying the stream, and a hole in the log was never filled (WI 487).
+	/// The kept cursors go before the log: over a log that was wiped, or filled again since, they skip what it no longer holds, while a
+	/// full log without cursors costs a resend.
 	/// </remarks>
 	public async Task ClearLocalStorageAsync()
 	{
 		_ended = true;
 		_cts.Cancel();
 		Wake();
+		if (_stateStore is not null)
+		{
+			await _stateStore.SaveAsync(StreamKey, new EventReplicationState { MyNodeId = _eventReplicationState.MyNodeId }, CancellationToken.None);
+		}
 		await WipeLocalAsync();
-		await TrySaveStateAsync(CancellationToken.None); // the cursors of an empty log; refused, the resync still goes on, and the next run clears them
 	}
 
-	/// <summary>Empties the local log, the dedup and the cursors in memory; the caller decides whether the run goes on.</summary>
+	/// <summary>Empties the local log, the dedup and the cursors in memory; the caller has cleared the saved cursors first.</summary>
 	async Task WipeLocalAsync()
 	{
 		lock (_skipSet)
@@ -1592,6 +1601,5 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			await clearable.ClearAllAsync();
 		}
-		await SaveStateAsync();
 	}
 }
