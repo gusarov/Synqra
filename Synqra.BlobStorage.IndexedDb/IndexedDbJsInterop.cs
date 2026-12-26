@@ -77,6 +77,13 @@ public class IndexedDbJsInterop : IAsyncDisposable
 		return await module.InvokeAsync<string[]>("appendBatchAtTail", databaseName, objectStoreName, storeName, keyTexts, blobs, jsons, uniqueTags, expectedTailText, partitionText);
 	}
 
+	/// <summary>Whether a page other than this one holds the database open now (a shared Web Lock each opening page holds).</summary>
+	public async Task<bool> IsOpenElsewhereAsync(string databaseName)
+	{
+		var module = await _moduleTask.Value;
+		return await module.InvokeAsync<bool>("isOpenElsewhere", databaseName);
+	}
+
 	/// <summary>From now on <paramref name="listener"/> is told of every append another tab makes to the store (see appendAtTail).</summary>
 	public async Task ListenForPeerAppendsAsync(string databaseName, string storeName, DotNetObjectReference<IndexedDbPeerAppendListener> listener)
 	{

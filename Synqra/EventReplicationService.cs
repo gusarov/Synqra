@@ -1624,6 +1624,52 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 	}
 
+	/// <summary>
+	/// Before the run starts, and before anything reads the log: a local log holding more than <see cref="EventReplicationConfig.StartFreshAfter"/>
+	/// events is cleared when the master has acknowledged everything in it and no other page holds it open, so this load takes the
+	/// master's snapshot instead of replaying the log. Anything else keeps the log, and the load replays it as before. True when cleared.
+	/// </summary>
+	public async Task<bool> StartFreshIfLongAsync(CancellationToken cancellationToken = default)
+	{
+		var cleared = false;
+		if (_config.StartFreshAfter > 0 && StreamKey != default && _storage is IEventIdIndex index and IClearableAppendStorage clearable and ISharedAppendStorage shared)
+		{
+			var held = await index.EnumerateEventIdsAsync(cancellationToken).Take(_config.StartFreshAfter + 1).CountAsync(cancellationToken); // past the limit, the rest need not be counted
+			if (held > _config.StartFreshAfter)
+			{
+				var saved = _stateStore is null ? null : await _stateStore.LoadAsync(StreamKey, cancellationToken);
+				var kept = await FindWhyKeptAsync(saved, shared, cancellationToken);
+				if (kept is null)
+				{
+					await _stateStore!.SaveAsync(StreamKey, new EventReplicationState { MyNodeId = saved!.MyNodeId }, cancellationToken); // first, as Force Resync: no old cursor survives the clear
+					await clearable.ClearAllAsync(cancellationToken);
+					cleared = true;
+				}
+				EmergencyLog.Default.Stage($"replication: the local log holds over {_config.StartFreshAfter} events: {kept ?? "cleared, this load takes the master's snapshot"}");
+			}
+		}
+		return cleared;
+	}
+
+	/// <summary>Why a long log must stay: what clearing it could lose. Null when nothing.</summary>
+	async Task<string?> FindWhyKeptAsync(EventReplicationState? saved, ISharedAppendStorage shared, CancellationToken cancellationToken)
+	{
+		string? kept = null;
+		if (saved is null || saved.LastSequenceFromMe == default)
+		{
+			kept = "kept, no record of where the master's acknowledgements reach in it";
+		}
+		else if (await _storage.ReadStreamAsync(StreamKey, saved.LastSequenceFromMe, cancellationToken).AnyAsync(cancellationToken))
+		{
+			kept = "kept, it holds events after the last one the master acknowledged";
+		}
+		else if (await shared.IsOpenElsewhereAsync(cancellationToken))
+		{
+			kept = "kept, another page holds it open";
+		}
+		return kept;
+	}
+
 	/// <summary>Edits made since the first try of a Force Resync are only here until the master answers: the try fails, and a later one wipes.</summary>
 	void ThrowIfEditsAwaitAnswer()
 	{

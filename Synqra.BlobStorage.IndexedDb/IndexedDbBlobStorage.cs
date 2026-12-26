@@ -23,6 +23,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	, IClearableBlobStorage
 	, IUniqueTagIndex
 	, IPeerAppendBlobStorage
+	, ISharedBlobStorage
 	where TKey : notnull, IComparable<TKey>
 {
 	private readonly IndexedDbJsInterop _indexedDbInterop;
@@ -46,6 +47,9 @@ internal class IndexedDbBlobStorage<TKey> :
 	public event Action? PeerAppended;
 
 	public bool WantsJsonMirror => _options.PopulateDebugJson;
+
+	/// <inheritdoc />
+	public Task<bool> IsOpenElsewhereAsync(CancellationToken cancellationToken = default) => _indexedDbInterop.IsOpenElsewhereAsync(_databaseName);
 
 	public IndexedDbBlobStorage(
 		  IndexedDbJsInterop jsInterop
