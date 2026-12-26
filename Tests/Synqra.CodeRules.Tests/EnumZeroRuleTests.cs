@@ -18,11 +18,6 @@ public class EnumZeroRuleTests
 		"Synqra.BlobStorage.TailAppendResult",
 	];
 
-	// Mirror a foreign ABI: their numbers are not ours to choose, exempt for good.
-	readonly HashSet<string> _foreignAbi =
-	[
-	];
-
 	string RepositoryRoot => typeof(EnumZeroRuleTests).Assembly
 		.GetCustomAttributes<AssemblyMetadataAttribute>()
 		.Single(attribute => attribute.Key == "RepositoryRoot")
@@ -35,25 +30,29 @@ public class EnumZeroRuleTests
 		var enums = new EnumScanner(RepositoryRoot).ScanEnums();
 		var problems = DescribeViolations(enums)
 			.Concat(DescribeStaleEntries(enums, _existingViolations, "existing violations"))
-			.Concat(DescribeStaleEntries(enums, _foreignAbi, "foreign ABI"))
 			.ToList()
 			;
-		Console.WriteLine($"Scanned {enums.Count} enums; {enums.Count(IsViolation)} give 0 a meaning, {_existingViolations.Count} older violations and {_foreignAbi.Count} foreign ABI mirrors on the lists.");
+		Console.WriteLine($"Scanned {enums.Count} enums; {enums.Count(IsViolation)} give 0 a meaning, {enums.Count(IsWindowsMirror)} mirror a Windows API type, {_existingViolations.Count} older violations listed.");
 		await Assert.That(problems).IsEmpty().Because(Environment.NewLine + string.Join(Environment.NewLine, problems));
 	}
 
 	bool IsNoValueName(string name)
 		=> _noValueNames.Contains(name) || name.StartsWith("Unknown", StringComparison.Ordinal);
 
+	// An enum that copies a Windows API type keeps that API's numbers, only with the mirror comment right above it.
+	bool IsWindowsMirror(ScannedEnum scanned)
+		=> scanned.MirrorComment is not null;
+
 	bool IsViolation(ScannedEnum scanned)
-		=> scanned.ZeroMember is { } zero
-			? !IsNoValueName(zero)
-			: scanned.HasUnresolvedValue;
+		=> !IsWindowsMirror(scanned)
+			&& (scanned.ZeroMember is { } zero
+				? !IsNoValueName(zero)
+				: scanned.HasUnresolvedValue);
 
 	IEnumerable<string> DescribeViolations(IReadOnlyList<ScannedEnum> enums)
 		=> enums
 			.Where(IsViolation)
-			.Where(scanned => !_existingViolations.Contains(scanned.FullName) && !_foreignAbi.Contains(scanned.FullName))
+			.Where(scanned => !_existingViolations.Contains(scanned.FullName))
 			.Select(DescribeViolation)
 			;
 
@@ -64,7 +63,9 @@ public class EnumZeroRuleTests
 			: "a member value cannot be computed from the source, so the scan cannot prove 0 is unused";
 		return $"Enum {scanned.FullName} ({scanned.File}:{scanned.Line}): {cause}. "
 			+ "Fix: start the members from 1 (give the first member '= 1'), "
-			+ "or add 'None = 0' (or 'Unknown = 0') as the first member.";
+			+ "or add 'None = 0' (or 'Unknown = 0') as the first member. "
+			+ "Only an enum that copies a Windows API type keeps a meaningful 0, and only with this comment right above it: "
+			+ "'// Mirrors Win32 <API type>; 0 is <API constant>.'";
 	}
 
 	// A listed enum that is gone or passes now must leave the list.

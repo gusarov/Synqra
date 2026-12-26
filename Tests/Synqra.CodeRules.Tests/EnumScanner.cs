@@ -6,8 +6,8 @@ using Microsoft.CodeAnalysis.Text;
 
 namespace Synqra.CodeRules.Tests;
 
-// One enum as the scan saw it: its first member whose value is 0, if any.
-public sealed record ScannedEnum(string FullName, string File, int Line, string? ZeroMember, bool HasUnresolvedValue);
+// One enum as the scan saw it: its first member whose value is 0, if any, and its Windows API mirror comment, if any.
+public sealed record ScannedEnum(string FullName, string File, int Line, string? ZeroMember, bool HasUnresolvedValue, string? MirrorComment);
 
 // Reads every C# file and every Razor @code block under a root with Roslyn, so projects no test loads (samples, generators) are seen too.
 public sealed class EnumScanner
@@ -23,6 +23,8 @@ public sealed class EnumScanner
 	readonly Regex _rootNamespaceProperty = new(@"<RootNamespace>\s*([\w.]+)\s*</RootNamespace>", RegexOptions.Compiled);
 	readonly Regex _conditionDirective = new(@"^\s*#\s*(?:if|elif)\b(.*)$", RegexOptions.Compiled | RegexOptions.Multiline);
 	readonly Regex _identifier = new(@"[A-Za-z_]\w*", RegexOptions.Compiled);
+	// The one wording that marks an enum copying a Windows API type: "// Mirrors Win32 MONITOR_DPI_TYPE; 0 is MDT_EFFECTIVE_DPI."
+	readonly Regex _mirrorComment = new(@"^//\s*Mirrors Win32 [A-Za-z0-9_]+\*?; 0 is [A-Za-z0-9_]+\.$", RegexOptions.Compiled);
 	// A Razor block sits inside a wrapper: its enum lines count from the line the block starts on.
 	readonly Dictionary<SyntaxTree, int> _lineOffsets = [];
 
@@ -164,6 +166,13 @@ public sealed class EnumScanner
 	string JoinNamespace(string root, List<string> below)
 		=> string.Join('.', [root, .. below]);
 
+	string? FindMirrorComment(EnumDeclarationSyntax declaration)
+		=> declaration.GetLeadingTrivia()
+			.Where(trivia => trivia.IsKind(SyntaxKind.SingleLineCommentTrivia))
+			.Select(trivia => trivia.ToString().Trim())
+			.FirstOrDefault(comment => _mirrorComment.IsMatch(comment))
+			;
+
 	IEnumerable<ScannedEnum> DescribeEnums(SemanticModel model, SyntaxTree tree)
 		=> tree.GetRoot()
 			.DescendantNodes()
@@ -186,6 +195,7 @@ public sealed class EnumScanner
 			, declaration.GetLocation().GetLineSpan().StartLinePosition.Line + 1 + _lineOffsets.GetValueOrDefault(declaration.SyntaxTree)
 			, zero?.Name
 			, fields.Any(field => !field.HasConstantValue)
+			, FindMirrorComment(declaration)
 			);
 	}
 }
