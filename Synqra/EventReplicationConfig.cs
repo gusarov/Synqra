@@ -105,6 +105,13 @@ public class EventReplicationConfig
 	public virtual int ReceivedRunLimit { get; set; } = 500;
 
 	/// <summary>
+	/// The most events a client's local log may hold before a load starts fresh from the master's snapshot instead of replaying it
+	/// (<see cref="EventReplicationService.StartFreshIfLongAsync"/>). Nothing in the log ever shortens it, and every load replays it
+	/// whole. Zero or less: never.
+	/// </summary>
+	public virtual int StartFreshAfter { get; set; }
+
+	/// <summary>
 	/// Full WebSocket endpoint URI for the replication master. When set, overrides the default
 	/// <c>ws://localhost:{Port}/api/synqra/ws</c> construction so the WASM client can connect to
 	/// the correct remote host in deployed environments.

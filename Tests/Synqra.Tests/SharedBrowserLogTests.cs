@@ -129,6 +129,136 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(afterFirst).IsEquivalentTo([second.EventId]);
 	}
 
+	[Test]
+	public async Task Should_start_fresh_from_a_long_log_the_master_holds_whole()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var last = await AppendNodesAsync(log, streamId, 3);
+		var remembered = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, ServerWatermark = Guid.CreateVersion7(), });
+		var node = remembered.Saved!.MyNodeId;
+		using var replication = CreateReplication(log, streamId, remembered, startFreshAfter: 2);
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsTrue();
+
+		await Assert.That(await log.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(0);
+		await Assert.That(remembered.Saved!.ServerWatermark).IsEqualTo(default(Guid)).Because("an empty log and no watermark: the next HELLO asks for the snapshot");
+		await Assert.That(remembered.Saved.LastSequenceFromMe).IsEqualTo(default(Guid));
+		await Assert.That(remembered.Saved.MyNodeId).IsEqualTo(node);
+		await AppendNodesAsync(log, streamId, 1);
+		await Assert.That(await log.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(1).Because("the cleared log takes and reads back new events");
+	}
+
+	[Test]
+	[Arguments(false)]
+	[Arguments(true)] // IndexedDB's clearStore takes the metadata records with the events
+	public async Task Should_leave_cursors_of_the_new_log_in_the_state_kept_beside_it(bool clearTakesMetadata)
+	{
+		var streamId = Guid.NewGuid();
+		var storage = new BlobEventStorage(new SharedTailStore { ClearTakesMetadata = clearTakesMetadata, }.OpenTab(), ServiceProvider.GetRequiredService<ISbxSerializerFactory>());
+		var log = new ClientEventLog(storage, new EventSequencer(Options.Create(new EventSequencerOptions())));
+		var last = await AppendNodesAsync(log, streamId, 3);
+		var kept = new MetadataReplicationStateStore(storage); // the state as a record of the log's own storage, as a browser keeps it
+		var node = Guid.NewGuid();
+		await kept.SaveAsync(streamId, new EventReplicationState { MyNodeId = node, LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, ServerWatermark = Guid.CreateVersion7(), });
+		using var replication = CreateReplication(log, streamId, kept, startFreshAfter: 2);
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsTrue();
+
+		var state = await kept.LoadAsync(streamId);
+		await Assert.That(state).IsNotNull().Because("the clear must not take the cursors of the new log with it");
+		await Assert.That((state!.LastSequenceFromMe, state.LastEventIdFromMe, state.ServerWatermark)).IsEqualTo((default(Guid), default(Guid), default(Guid))).Because("no cursor of the old log survives: the next HELLO asks for the snapshot");
+		await Assert.That(state.MyNodeId).IsEqualTo(node);
+	}
+
+	[Test]
+	public async Task Should_keep_a_long_log_holding_an_event_the_master_has_not_acknowledged()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var acknowledged = await AppendNodesAsync(log, streamId, 2);
+		await AppendNodesAsync(log, streamId, 1);
+		var remembered = new RememberedState(new EventReplicationState { LastEventIdFromMe = acknowledged.EventId, LastSequenceFromMe = acknowledged.SequenceId, });
+		using var replication = CreateReplication(log, streamId, remembered, startFreshAfter: 2);
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(await log.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(3);
+	}
+
+	[Test]
+	public async Task Should_keep_a_long_log_another_tab_holds_open()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		Store.OpenTab();
+		var last = await AppendNodesAsync(log, streamId, 3);
+		var remembered = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, });
+		using var replication = CreateReplication(log, streamId, remembered, startFreshAfter: 2);
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(await log.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(3);
+	}
+
+	[Test]
+	public async Task Should_keep_a_long_log_with_no_record_of_the_masters_acknowledgements()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var last = await AppendNodesAsync(log, streamId, 3);
+		var remembered = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, }); // an older build's entry: no place in the log
+		using var replication = CreateReplication(log, streamId, remembered, startFreshAfter: 2);
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(await log.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(3);
+	}
+
+	[Test]
+	public async Task Should_keep_a_log_within_the_limit()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var last = await AppendNodesAsync(log, streamId, 2);
+		var remembered = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, });
+		using var replication = CreateReplication(log, streamId, remembered, startFreshAfter: 2);
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(await log.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(2);
+	}
+
+	IEventLog OpenLog(SharedTailStore.Tab tab)
+		=> new ClientEventLog(new BlobEventStorage(tab, ServiceProvider.GetRequiredService<ISbxSerializerFactory>()), new EventSequencer(Options.Create(new EventSequencerOptions())));
+
+	EventReplicationService CreateReplication(IEventLog log, Guid streamId, IEventReplicationStateStore remembered, int startFreshAfter)
+	{
+		var config = new EventReplicationConfig { StreamId = streamId, StartFreshAfter = startFreshAfter, };
+		return new EventReplicationService(Options.Create(config), log, new EventReplicationState(), new SbxNetworkSerializationService(ServiceProvider.GetRequiredService<ISbxSerializerFactory>()), config: config, stateStore: remembered);
+	}
+
+	/// <summary>Appends that many new nodes; the last one, stamped.</summary>
+	async Task<Event> AppendNodesAsync(IEventLog log, Guid streamId, int count)
+	{
+		Event last = null!;
+		for (var i = 0; i < count; i++)
+		{
+			last = NodeAdded(streamId, Guid.CreateVersion7(), Guid.NewGuid());
+			await log.AppendAsync(last);
+		}
+		return last;
+	}
+
+	sealed class RememberedState(EventReplicationState remembered) : IEventReplicationStateStore
+	{
+		public EventReplicationState? Saved { get; private set; } = remembered;
+
+		public Task<EventReplicationState?> LoadAsync(Guid streamId, CancellationToken cancellationToken = default) => Task.FromResult(Saved);
+
+		public Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
+		{
+			Saved = state;
+			return Task.CompletedTask;
+		}
+	}
+
 	ComponentAddedEvent NodeAdded(Guid streamId, Guid eventId, Guid nodeId, TypeMetadata? container = null)
 	{
 		container ??= ServiceProvider.GetRequiredService<ITypeMetadataProvider>().GetTypeMetadata(typeof(TestComponentNode));
@@ -165,6 +295,14 @@ public class SharedBrowserLogTests : TestsStateManagement
 			return tab;
 		}
 
+		int CountOtherTabs(Tab tab)
+		{
+			lock (_tabs)
+			{
+				return _tabs.Count(x => x != tab);
+			}
+		}
+
 		void TellOthers(Tab writer)
 		{
 			Tab[] others;
@@ -179,9 +317,11 @@ public class SharedBrowserLogTests : TestsStateManagement
 		}
 
 		/// <summary>One tab's view of the shared store: every read and write is the store's; an append that lands is told to the other tabs.</summary>
-		public sealed class Tab(SharedTailStore store) : ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>, IPeerAppendBlobStorage, IClearableBlobStorage
+		public sealed class Tab(SharedTailStore store) : ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>, IPeerAppendBlobStorage, IClearableBlobStorage, ISharedBlobStorage
 		{
 			public event Action? PeerAppended;
+
+			public Task<bool> IsOpenElsewhereAsync(CancellationToken cancellationToken = default) => Task.FromResult(store.CountOtherTabs(this) > 0);
 
 			public void HearPeerAppend() => PeerAppended?.Invoke();
 
@@ -264,11 +404,14 @@ public class SharedBrowserLogTests : TestsStateManagement
 		/// A Force Resync's wipe: every event record and tag goes, for every tab. IndexedDB's clearStore takes the schema records too, and
 		/// what another open tab writes next then cannot be read back (TODO.md): kept here, so a test of the fold does not depend on it.
 		/// </summary>
+		/// <summary>Whether <see cref="ClearAllAsync"/> takes the metadata records too, as IndexedDB's clearStore does.</summary>
+		public bool ClearTakesMetadata { get; init; }
+
 		public Task ClearAllAsync()
 		{
 			lock (_blobs)
 			{
-				foreach (var key in _blobs.Keys.Where(x => x.Stream != SynqraGuids.SynqraMetadataPartitionId).ToList())
+				foreach (var key in _blobs.Keys.Where(x => ClearTakesMetadata || x.Stream != SynqraGuids.SynqraMetadataPartitionId).ToList())
 				{
 					_blobs.Remove(key);
 				}

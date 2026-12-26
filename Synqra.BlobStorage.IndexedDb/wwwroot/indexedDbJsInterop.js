@@ -60,7 +60,28 @@ async function finished(transaction, read) {
     const [result] = await Promise.all([read, completion(transaction)]);
     return result;
 }
+// Every page that opens a database holds a shared Web Lock named after it until the page goes away, so a page can tell whether
+// any other page has the database open (isOpenElsewhere). The lock is never released here: the browser drops it with the page.
+const openLockPrefix = "synqra-open:";
+const openLocks = new Set();
+function holdOpenLock(databaseName) {
+    if (!openLocks.has(databaseName) && typeof navigator !== "undefined" && navigator.locks) {
+        openLocks.add(databaseName);
+        navigator.locks.request(`${openLockPrefix}${databaseName}`, { mode: "shared" }, () => new Promise(() => { }));
+    }
+}
+// Whether a page other than this one holds the database open now. A browser without Web Locks cannot tell: it answers true.
+export async function isOpenElsewhere(databaseName) {
+    let elsewhere = true;
+    if (typeof navigator !== "undefined" && navigator.locks) {
+        const state = await navigator.locks.query();
+        const holders = (state.held ?? []).filter(x => x.name === `${openLockPrefix}${databaseName}`).length;
+        elsewhere = holders > (openLocks.has(databaseName) ? 1 : 0);
+    }
+    return elsewhere;
+}
 export function initialize(databaseName, objectStoreName) {
+    holdOpenLock(databaseName);
     let existing = openDatabases.get(databaseName);
     if (!existing) {
         existing = openCore(databaseName, objectStoreName);

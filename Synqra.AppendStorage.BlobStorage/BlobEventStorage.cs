@@ -12,12 +12,13 @@ namespace Synqra.AppendStorage.BlobStorage;
 /// <see cref="Event.EventId"/>, checked and written in one transaction. Tabs sharing the store then agree on one arrival
 /// order and keep one copy of each event without talking to each other. Over any other blob store it appends as the base.
 /// </summary>
-public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, IMetadataStorage
+public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, IMetadataStorage, ISharedAppendStorage
 {
 	readonly IBlobStorage<(Guid Stream, Guid Sequence)> _blobStorage;
 	readonly ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>? _tailAppend;
 	readonly IUniqueTagIndex? _tags;
 	readonly IPeerAppendBlobStorage? _peers;
+	readonly ISharedBlobStorage? _shared;
 	readonly GuidExtensions.Generator _stamps = GuidExtensions.CreateGenerator();
 
 	public BlobEventStorage(IBlobStorage<(Guid Stream, Guid Sequence)> blobStorage, ISbxSerializerFactory serializerFactory, JsonSerializerOptions? jsonMirrorOptions = null)
@@ -27,7 +28,12 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 		_tailAppend = blobStorage as ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>;
 		_tags = _tailAppend as IUniqueTagIndex;
 		_peers = blobStorage as IPeerAppendBlobStorage;
+		_shared = blobStorage as ISharedBlobStorage;
 	}
+
+	/// <summary>The blob store's answer when it can tell; a store that cannot is taken as shared.</summary>
+	public Task<bool> IsOpenElsewhereAsync(CancellationToken cancellationToken = default)
+		=> _shared?.IsOpenElsewhereAsync(cancellationToken) ?? Task.FromResult(true);
 
 	/// <summary>The blob store's own signal when several writers share it (tabs over one IndexedDB); otherwise never raised.</summary>
 	public event Action? PeerAppended
