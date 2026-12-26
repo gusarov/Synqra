@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Synqra.AppendStorage;
+using Synqra.BinarySerializer;
 using Synqra.Tests.SampleModels.Syncronization;
 using Synqra.Tests.Simulator;
 using Synqra.Tests.TestHelpers;
@@ -43,69 +44,110 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		await Assert.That(remembered.Saved!.LastEventIdFromMe).IsEqualTo(default(Guid));
 	}
 
-	/// <summary>The state store refuses the last save (another tab wrote the record): the log is wiped already, so the resync goes on.</summary>
+	/// <summary>The state store refuses to clear the cursors: the caller gets the store's own exception, and nothing is wiped.</summary>
 	[Test]
-	public async Task A_force_resync_whose_last_save_is_refused_still_succeeds()
+	public async Task A_refused_force_resync_wipes_nothing()
 	{
 		var streamId = Guid.NewGuid();
-		var nodeMaster = new SynqraTestNode(streamId, builder => { }, masterHost: true);
-		await nodeMaster.Started;
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
 		var log = new ClearableLog();
 		var remembered = new RememberingStateStore();
-		var nodeA = new SynqraTestNode(streamId, builder =>
-		{
-			builder.Services.AddSingleton<IAppendStorage<Event, (Guid, Guid)>>(log);
-			builder.Services.AddSingleton<IEventReplicationStateStore>(remembered);
-		}) { Port = nodeMaster.Port };
-		await nodeA.Started;
-		await WaitForOnlineAsync(nodeA);
-		nodeA.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "before the resync" });
-		await WaitUntilAsync(() => Task.FromResult(remembered.Saved?.LastEventIdFromMe != default), "the write is acknowledged");
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		var held = log.Count;
 		remembered.Refuses = true;
 
-		await nodeA.Host.Services.GetRequiredService<IEventReplicationService>().ClearLocalStorageAsync();
+		var refusal = await Assert.ThrowsAsync<IOException>(async () => await client.Host.Services.GetRequiredService<IEventReplicationService>().ClearLocalStorageAsync());
 
-		await Assert.That(log.Count).IsEqualTo(0);
-		await Assert.That(remembered.Refused).IsGreaterThan(0).Because("the last save was tried");
+		await Assert.That(refusal).IsSameReferenceAs(remembered.Refusal);
+		await Assert.That(log.Count).IsEqualTo(held);
+		await client.Host.StopAsync();
 	}
 
 	/// <summary>
-	/// The state store is apart from the log and refuses the resync's last save, so the old cursors stay. The next run stores the first
-	/// event and ends before any save of its own lands. The run after that takes the whole stream: it does not resume from the old cursors.
+	/// The state store, apart from the log, refuses the resync's save, and the user writes on: before the reload, or after it while the
+	/// store still refuses. Over a wiped log that write would let the next run resume from the old cursors, past items it does not hold.
 	/// </summary>
 	[Test]
-	public async Task Cursors_a_refused_resync_left_are_not_resumed_from_later()
+	[Arguments(false)]
+	[Arguments(true)]
+	public async Task A_local_write_after_a_refused_force_resync_hides_nothing(bool afterReload)
 	{
 		var streamId = Guid.NewGuid();
-		var nodeMaster = new SynqraTestNode(streamId, builder => { }, masterHost: true, useRealEndpoint: true);
-		await nodeMaster.Started;
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
 		var log = new ClearableLog();
 		var remembered = new RememberingStateStore();
-		var first = await StartClientAsync(nodeMaster, streamId, log, remembered);
-		await WaitForOnlineAsync(first);
-		for (var i = 0; i < 4; i++)
-		{
-			nodeMaster.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = $"task {i}" });
-		}
-		var held = await CountAsync(nodeMaster.Events);
-		await WaitUntilAsync(() => Task.FromResult(log.Count == held && remembered.Saved?.ServerWatermark != default), "the first run holds the stream");
+		var client = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
 		remembered.Refuses = true;
-		await first.Host.Services.GetRequiredService<IEventReplicationService>().ClearLocalStorageAsync();
-		await first.Host.StopAsync();
-		await Assert.That(remembered.Saved!.ServerWatermark).IsNotEqualTo(default(Guid)).Because("the old cursors stayed");
+		try
+		{
+			await client.Host.Services.GetRequiredService<IEventReplicationService>().ClearLocalStorageAsync();
+		}
+		catch (IOException ex) when (ex == remembered.Refusal)
+		{
+			// Expected: A_refused_force_resync_wipes_nothing covers it; this test is about what the runs after it hold.
+		}
+		if (afterReload)
+		{
+			client = await RestartClientAsync(client, nodeMaster, streamId, log, remembered);
+		}
 
+		var before = log.Count;
+		client.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "written on" });
+		await WaitUntilAsync(() => Task.FromResult(log.Count > before), "the write is in the local log");
+		await StopClientAsync(client, log);
 		remembered.Refuses = false;
-		remembered.RefusesCursors = true;
-		log.Capacity = 1;
-		var second = await StartClientAsync(nodeMaster, streamId, log, remembered);
-		await WaitUntilAsync(() => Task.FromResult(log.Count == 1), "the second run stores the first event only");
-		await second.Host.StopAsync();
+		client = await StartClientAsync(nodeMaster, streamId, log, remembered);
 
-		remembered.RefusesCursors = false;
-		log.Capacity = int.MaxValue;
-		var third = await StartClientAsync(nodeMaster, streamId, log, remembered);
-		await WaitUntilAsync(() => Task.FromResult(log.Count == held), "the third run holds the whole stream");
-		await third.Host.StopAsync();
+		await WaitUntilAsync(async () => (await ReadIdsAsync(nodeMaster.Events)).SetEquals(await ReadIdsAsync(log)), "the client and the master hold the same events");
+		await client.Host.StopAsync();
+	}
+
+	/// <summary>A crash between the two steps leaves the log with cleared cursors, never old cursors over a wiped log.</summary>
+	[Test]
+	public async Task A_force_resync_clears_the_saved_cursors_before_the_log()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var first = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		Guid? watermarkAtWipe = null;
+		log.Clearing = () => watermarkAtWipe = remembered.Saved!.ServerWatermark;
+
+		await first.Host.Services.GetRequiredService<IEventReplicationService>().ClearLocalStorageAsync();
+
+		await Assert.That(watermarkAtWipe).IsEqualTo(default(Guid));
+		await first.Host.StopAsync();
+	}
+
+	/// <summary>A log that cannot be read is wiped at start, but only once the old cursors are cleared; then the run takes the whole stream.</summary>
+	[Test]
+	public async Task An_unreadable_log_is_kept_until_the_old_cursors_are_cleared()
+	{
+		var streamId = Guid.NewGuid();
+		var nodeMaster = await StartMasterWithItemsAsync(streamId);
+		var log = new ClearableLog();
+		var remembered = new RememberingStateStore();
+		var first = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
+		var held = log.Count;
+		await StopClientAsync(first, log);
+		var wiped = false;
+		log.IdsUnreadable = true;
+		log.Clearing = () =>
+		{
+			wiped = true;
+			log.IdsUnreadable = false;
+		};
+		remembered.Refuses = true;
+		var before = remembered.Refused;
+
+		var second = await StartClientAsync(nodeMaster, streamId, log, remembered);
+
+		await WaitUntilAsync(() => Task.FromResult(remembered.Refused > before + 1), "the save is tried again");
+		await Assert.That(wiped).IsFalse();
+		remembered.Refuses = false;
+		await WaitUntilAsync(() => Task.FromResult(wiped && log.Count == held), "the run takes the whole stream again");
+		await second.Host.StopAsync();
 	}
 
 	/// <summary>While the store refuses to let go of the old cursors, the run takes no event; once it does, the run goes on by itself.</summary>
@@ -128,6 +170,47 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		remembered.Refuses = false;
 		await WaitUntilAsync(() => Task.FromResult(log.Count == held), "the run goes on once they are cleared");
 		await client.Host.StopAsync();
+	}
+
+	async Task<SynqraTestNode> StartMasterWithItemsAsync(Guid streamId)
+	{
+		var master = new SynqraTestNode(streamId, builder => { }, masterHost: true, useRealEndpoint: true);
+		await master.Started;
+		for (var i = 0; i < 4; i++)
+		{
+			master.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = $"task {i}" });
+		}
+		return master;
+	}
+
+	async Task<SynqraTestNode> StartClientHoldingStreamAsync(SynqraTestNode master, Guid streamId, ClearableLog log, RememberingStateStore states)
+	{
+		var client = await StartClientAsync(master, streamId, log, states);
+		var held = await CountAsync(master.Events);
+		await WaitUntilAsync(() => Task.FromResult(log.Count == held && states.Saved is { } saved && saved.ServerWatermark != default), "the client holds the stream");
+		return client;
+	}
+
+	async Task<SynqraTestNode> RestartClientAsync(SynqraTestNode client, SynqraTestNode master, Guid streamId, ClearableLog log, RememberingStateStore states)
+	{
+		await StopClientAsync(client, log);
+		return await StartClientAsync(master, streamId, log, states);
+	}
+
+	async Task StopClientAsync(SynqraTestNode client, ClearableLog log)
+	{
+		await client.Host.StopAsync();
+		log.ReadBack(client.Host.Services.GetRequiredService<ISbxSerializerFactory>().CreateSerializer());
+	}
+
+	async Task<HashSet<Guid>> ReadIdsAsync(IAppendStorage<Event, (Guid, Guid)> log)
+	{
+		var ids = new HashSet<Guid>();
+		await foreach (var ev in log.GetAllAsync())
+		{
+			ids.Add(ev.EventId);
+		}
+		return ids;
 	}
 
 	async Task<SynqraTestNode> StartClientAsync(SynqraTestNode master, Guid streamId, ClearableLog log, IEventReplicationStateStore states)
@@ -235,19 +318,18 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		/// <summary>Whether a save fails, as another tab's write of the same record makes it.</summary>
 		public bool Refuses { get; set; }
 
-		/// <summary>Whether a save that names a place in the stream fails, while one that clears the cursors lands.</summary>
-		public bool RefusesCursors { get; set; }
-
 		public int Refused { get; private set; }
+
+		public IOException Refusal { get; } = new("the key is taken");
 
 		public Task<EventReplicationState?> LoadAsync(Guid streamId, CancellationToken cancellationToken = default) => Task.FromResult(Saved is null ? null : Copy(Saved));
 
 		public Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
 		{
-			if (Refuses || RefusesCursors && (state.ServerWatermark != default || state.LastEventIdFromMe != default))
+			if (Refuses)
 			{
 				Refused++;
-				throw new InvalidOperationException("the key is taken");
+				throw Refusal;
 			}
 			Saved = Copy(state);
 			return Task.CompletedTask;
@@ -257,10 +339,47 @@ internal class ForceResyncSyncronizationTests : BaseTest
 	}
 
 	/// <summary>A client's local log in memory that can be wiped, as the browser's IndexedDB one can.</summary>
-	sealed class ClearableLog : DurableLog, IClearableAppendStorage
+	sealed class ClearableLog : DurableLog, IClearableAppendStorage, IEventIdIndex
 	{
+		/// <summary>Whether the replicator's read of the log at start fails, as over a damaged record.</summary>
+		public bool IdsUnreadable { get; set; }
+
+		public async IAsyncEnumerable<Guid> EnumerateEventIdsAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+		{
+			if (IdsUnreadable)
+			{
+				throw new InvalidDataException("a record cannot be read");
+			}
+			await foreach (var ev in GetAllAsync(default, cancellationToken))
+			{
+				yield return ev.EventId;
+			}
+		}
+
+		/// <summary>Replaces each event with what a store on disk gives the next run: its own copy, not the last run's objects.</summary>
+		public void ReadBack(ISbxSerializer serializer)
+		{
+			var buffer = new byte[64 * 1024];
+			lock (Events)
+			{
+				foreach (var (key, ev) in Events.ToArray())
+				{
+					var end = 0;
+					serializer.Serialize<Event>(buffer, ref end, ev);
+					var start = 0;
+					var copy = serializer.Deserialize<Event>(buffer.AsSpan(0, end), ref start);
+					copy.StreamId = key.Item1;
+					copy.SequenceId = key.Item2;
+					Events[key] = copy;
+				}
+			}
+		}
+
+		public Action? Clearing { get; set; }
+
 		public Task ClearAllAsync(CancellationToken cancellationToken = default)
 		{
+			Clearing?.Invoke();
 			lock (Events)
 			{
 				Events.Clear();
@@ -273,9 +392,6 @@ internal class ForceResyncSyncronizationTests : BaseTest
 	class DurableLog : IAppendStorage<Event, (Guid, Guid)>
 	{
 		protected SortedDictionary<(Guid, Guid), Event> Events { get; } = new(Comparer<(Guid, Guid)>.Create((a, b) => a.Item1.CompareBigEndian(b.Item1) is var first && first != 0 ? first : a.Item2.CompareBigEndian(b.Item2)));
-
-		/// <summary>An append past this many events fails, as in a run that is cut short.</summary>
-		public int Capacity { get; set; } = int.MaxValue;
 
 		public int Count
 		{
@@ -292,10 +408,6 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		{
 			lock (Events)
 			{
-				if (Events.Count >= Capacity)
-				{
-					throw new IOException("the log is full");
-				}
 				Events.Add((item.StreamId, item.SequenceId), item);
 			}
 			return Task.CompletedTask;
