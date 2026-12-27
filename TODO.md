@@ -53,3 +53,7 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
   but a root deleted in between leaves the list's last slot null, and `ICollection<T>`'s two calls give `CopyTo` no way to
   shrink it. Callers that must not see a torn read enumerate once (`ContosoScene`). A store-level answer: collections that
   do not expose `Count` and `CopyTo` as separate reads, or a `Count` served from the same read.
+- [ ] **A failed command is not rolled back.** `InMemoryProjection` applies a command's events before it stores them, and
+  events carry no inverse: when the append fails the model keeps the edit until it is built from the log again.
+  `ICommandFailureSource.CommandFailed` tells the app (`AppliedNotStored`); only it does so, the Mongo, SQLite and file stores
+  do not implement it yet. A real rollback, or storing before applying, is its own design.

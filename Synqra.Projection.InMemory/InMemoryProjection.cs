@@ -40,7 +40,7 @@ public static class InMemoryStoreContextExtensions
 /// It can be used to replay events from scratch
 /// It can also be treated like EF DataContext
 /// </summary>
-public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVisitor<CommandHandlerContext>, IEventVisitor<EventVisitorContext>, ILinkIndex, IComponentIndex, IReplayProjection, ICommittedEventSource
+public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVisitor<CommandHandlerContext>, IEventVisitor<EventVisitorContext>, ILinkIndex, IComponentIndex, IReplayProjection, ICommittedEventSource, ICommandFailureSource
 {
 	private static UTF8Encoding _utf8nobom = new UTF8Encoding(false, false);
 	static InMemoryProjection()
@@ -509,6 +509,47 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 
 	public async Task SubmitCommandAsync(ISynqraCommand newCommand, CommandSubmissionOptions? options = null)
 	{
+		var progress = new CommandProgress();
+		try
+		{
+			await SubmitCommandAsync(newCommand, options, progress);
+		}
+		catch (Exception ex)
+		{
+			TellCommandFailed(newCommand, ex, progress); // the listeners hear of it first; the caller gets the exception itself
+			throw;
+		}
+	}
+
+	public event Action<CommandFailure>? CommandFailed;
+
+	/// <summary>How far a submitted command got: what a failure left behind.</summary>
+	sealed class CommandProgress
+	{
+		public bool IsApplied { get; set; }
+
+		public bool IsStored { get; set; }
+	}
+
+	/// <summary>Tells the listeners of a command whose events are in no log; one that failed after they were stored is not told.</summary>
+	void TellCommandFailed(ISynqraCommand command, Exception exception, CommandProgress progress)
+	{
+		if (!progress.IsStored && CommandFailed is { } listeners)
+		{
+			try
+			{
+				listeners(new CommandFailure(command, exception, progress.IsApplied ? CommandFailureKind.AppliedNotStored : CommandFailureKind.NotApplied));
+			}
+			catch (Exception ex)
+			{
+				// Tolerable: the caller still gets the command's own exception, which a listener's must not replace.
+				EmergencyLog.Default.LogError(ex, "InMemoryProjection: a CommandFailed listener threw.");
+			}
+		}
+	}
+
+	async Task SubmitCommandAsync(ISynqraCommand newCommand, CommandSubmissionOptions? options, CommandProgress progress)
+	{
 		// Normalize first — fill in CommandId and StreamId, and resolve the target ids from
 		// TargetObject if the caller gave us the model reference but not the ids. This is
 		// read-only state lookup, no events emitted, so it is safe to run before the precondition check.
@@ -550,7 +591,7 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 					throw new ConcurrencyException(precheckSoc.TargetId, options.ExpectedLastEventId, actual);
 				}
 			}
-			await ProcessCommandAsync(newCommand);
+			await ProcessCommandAsync(newCommand, progress);
 		});
 	}
 
@@ -594,11 +635,20 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 	// [UnsupportedOSPlatform("browser")]
 	public void SubmitCommand(Command newCommand)
 	{
-		_gate.Run(() =>
+		var progress = new CommandProgress();
+		try
 		{
-			using var _ = new NoSynchronizationContext();
-			ProcessCommandAsync(newCommand).GetAwaiter().GetResult();
-		});
+			_gate.Run(() =>
+			{
+				using var _ = new NoSynchronizationContext();
+				ProcessCommandAsync(newCommand, progress).GetAwaiter().GetResult();
+			});
+		}
+		catch (Exception ex)
+		{
+			TellCommandFailed(newCommand, ex, progress);
+			throw;
+		}
 	}
 
 	/// <summary>
@@ -610,7 +660,7 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 	/// <summary>
 	/// Process and apply it locally
 	/// </summary>
-	private async Task ProcessCommandAsync(ISynqraCommand newCommand)
+	private async Task ProcessCommandAsync(ISynqraCommand newCommand, CommandProgress progress)
 	{
 		var commandHandlingContext = new CommandHandlerContext { EmitCommandEvents = EmitCommandEvents };
 		if (newCommand is not Command cmd)
@@ -620,11 +670,17 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 		await cmd.AcceptAsync(this, commandHandlingContext);
 		foreach (var @event in commandHandlingContext.Events)
 		{
+			progress.IsApplied = true;
 			await ProcessEventAsync(@event); // error handling - how to rollback state of entire model?
 		}
-		if (_eventStorage != null)
+		if (_eventStorage == null)
+		{
+			progress.IsStored = true; // no log to hold them
+		}
+		else
 		{
 			await _eventStorage.AppendBatchAsync(commandHandlingContext.Events); // store event in storage and trigger replication
+			progress.IsStored = true;
 			// Another writer (a second browser tab, this host's replication) may have appended before these: jumping the
 			// cursor to them would skip that event for good. Catch up instead, stepping over our own (applied above).
 			foreach (var @event in commandHandlingContext.Events)

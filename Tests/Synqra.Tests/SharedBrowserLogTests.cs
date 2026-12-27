@@ -78,6 +78,98 @@ public class SharedBrowserLogTests : TestsStateManagement
 	}
 
 	/// <summary>
+	/// A command applied to the model whose events the log refused: the store tells its listeners, with the command the caller
+	/// submitted and the storage's own exception, before the submit itself fails. Both write paths: the awaited one, and the
+	/// synchronous one generated setters, collections and links use.
+	/// </summary>
+	[Test]
+	[Arguments(false)]
+	[Arguments(true)]
+	public async Task Should_tell_of_a_command_the_model_shows_and_the_log_did_not_store(bool synchronous)
+	{
+		var streamId = Guid.NewGuid();
+		var store = (IObjectStore)await ServiceProvider.GetRequiredService<IProjectionProvider>().GetAsync(streamId);
+		var failures = CatchCommandFailures(store);
+		var refusal = new IOException("another page cleared this local log");
+		Store.BeforeNextAppend = () => Task.FromException(refusal);
+		var command = AddNode(store, Guid.NewGuid());
+
+		var thrown = await Assert.ThrowsAsync<IOException>(() => SubmitAsync(store, command, synchronous));
+
+		await Assert.That(thrown).IsSameReferenceAs(refusal);
+		await Assert.That(failures.Count).IsEqualTo(1);
+		await Assert.That(failures[0].Kind).IsEqualTo(CommandFailureKind.AppliedNotStored);
+		await Assert.That(failures[0].Exception).IsSameReferenceAs(refusal).Because("the exception itself, not a copy of its text");
+		await Assert.That(failures[0].Command).IsSameReferenceAs(command);
+		await Assert.That(store.GetCollection<TestComponentNode>().Count()).IsEqualTo(1).Because("the model shows the edit: nothing is rolled back");
+		await Assert.That(Store.Count).IsEqualTo(0);
+	}
+
+	/// <summary>A command refused before any of its events was applied: told as not applied, the model as it was.</summary>
+	[Test]
+	[Arguments(false)]
+	[Arguments(true)]
+	public async Task Should_tell_of_a_command_that_was_not_applied(bool synchronous)
+	{
+		var store = (IObjectStore)await ServiceProvider.GetRequiredService<IProjectionProvider>().GetAsync(Guid.NewGuid());
+		var failures = CatchCommandFailures(store);
+		var command = AddNode(store, Guid.NewGuid());
+		command.StreamId = Guid.NewGuid(); // another stream's command: refused
+
+		var thrown = await Assert.ThrowsAsync<InvalidOperationException>(() => SubmitAsync(store, command, synchronous));
+
+		await Assert.That(failures.Count).IsEqualTo(1);
+		await Assert.That(failures[0].Kind).IsEqualTo(CommandFailureKind.NotApplied);
+		await Assert.That(failures[0].Exception).IsSameReferenceAs(thrown);
+		await Assert.That(failures[0].Command).IsSameReferenceAs(command);
+		await Assert.That(store.GetCollection<TestComponentNode>().Count()).IsEqualTo(0);
+	}
+
+	/// <summary>A command that is stored tells nothing, and a listener that throws does not replace the command's own exception.</summary>
+	[Test]
+	public async Task Should_tell_nothing_of_a_stored_command_and_keep_the_exception_when_a_listener_throws()
+	{
+		var store = (IObjectStore)await ServiceProvider.GetRequiredService<IProjectionProvider>().GetAsync(Guid.NewGuid());
+		var failures = CatchCommandFailures(store);
+		await store.SubmitCommandAsync(AddNode(store, Guid.NewGuid()));
+		await Assert.That(failures.Count).IsEqualTo(0);
+
+		((ICommandFailureSource)store).CommandFailed += _ => throw new NotSupportedException("a listener's own fault");
+		var refusal = new IOException("the store is down");
+		Store.BeforeNextAppend = () => Task.FromException(refusal);
+
+		var thrown = await Assert.ThrowsAsync<IOException>(() => store.SubmitCommandAsync(AddNode(store, Guid.NewGuid())));
+
+		await Assert.That(thrown).IsSameReferenceAs(refusal);
+		await Assert.That(failures.Count).IsEqualTo(1);
+	}
+
+	List<CommandFailure> CatchCommandFailures(IObjectStore store)
+	{
+		var failures = new List<CommandFailure>();
+		((ICommandFailureSource)store).CommandFailed += failures.Add;
+		return failures;
+	}
+
+	AddComponentCommand AddNode(IObjectStore store, Guid id)
+	{
+		var container = store.TypeMetadataProvider.GetTypeMetadata(typeof(TestComponentNode));
+		return new AddComponentCommand
+		{
+			TargetTypeId = container.TypeId,
+			CollectionId = container.CollectionId,
+			TargetId = id,
+			ComponentTypeId = container.TypeId,
+			ComponentId = id,
+			Data = new TestComponentNode { Name = "local" },
+		};
+	}
+
+	/// <summary>The awaited submit, or the synchronous one of generated setters, collections and links: off the browser it blocks and throws.</summary>
+	Task SubmitAsync(IObjectStore store, ISynqraCommand command, bool synchronous)
+		=> synchronous ? Task.Run(() => store.SubmitCommand(command)) : store.SubmitCommandAsync(command);
+
+	/// <summary>
 	/// A projection used to move its cursor to its own write's stamp. An event another tab appended just before that write,
 	/// not yet folded in here, then sat behind the cursor: skipped until a reload. Now the write catches up instead.
 	/// </summary>
