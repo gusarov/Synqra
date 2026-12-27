@@ -89,21 +89,26 @@ internal class IndexedDbBlobStorage<TKey> :
 	/// <summary>Another page asks to clear the database: every handler answers in turn. True when one declined.</summary>
 	async Task<bool> AnswerYieldAsync()
 	{
-		var wasReset = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		var fresh = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		var wasReset = Interlocked.CompareExchange(ref _yielded, fresh, null) ?? fresh; // asked again before it was back: one answer for both
 		var request = new YieldRequest(wasReset.Task);
-		foreach (var handler in YieldRequested?.GetInvocationList().Cast<Func<YieldRequest, Task>>() ?? [])
+		var letsGo = false;
+		try
 		{
-			await handler(request);
+			foreach (var handler in YieldRequested?.GetInvocationList().Cast<Func<YieldRequest, Task>>() ?? [])
+			{
+				await handler(request);
+			}
+			letsGo = !request.IsDeclined;
 		}
-		if (request.IsDeclined)
+		finally
 		{
-			wasReset.TrySetResult(false);
+			if (!letsGo) // declined, or a handler failed, perhaps after another one ended its run: that one hears it has the database still
+			{
+				CompleteYield(false);
+			}
 		}
-		else
-		{
-			_yielded = wasReset;
-		}
-		return request.IsDeclined;
+		return !letsGo;
 	}
 
 	/// <summary>This page has the database again; cleared meanwhile, it writes nothing more. A reset found on coming back from a freeze is told as a request already answered.</summary>

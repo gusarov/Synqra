@@ -259,6 +259,133 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(await acknowledged.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Cleared).Because("the damaged record is before the acknowledged one");
 	}
 
+	[Test]
+	public async Task Should_keep_a_long_log_that_holds_another_streams_events_too()
+	{
+		var streamId = Guid.NewGuid();
+		var otherStream = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var last = await AppendNodesAsync(log, streamId, 3);
+		await AppendNodesAsync(log, otherStream, 1);
+		using var replication = CreateReplication(log, streamId, new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, }), startFreshAfter: 2, new EventReplicationState { LastSequenceFromMe = last.SequenceId, });
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(await replication.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.NotSafe).Because("nothing says the master has the other stream's event");
+		await Assert.That(Store.Count).IsEqualTo(4);
+	}
+
+	/// <summary>The master names the stream of such a client, so its configuration does not: the check must read what the log holds.</summary>
+	[Test]
+	public async Task Should_not_clear_an_unsent_edit_of_a_client_whose_stream_the_master_names()
+	{
+		var streamId = Guid.NewGuid();
+		var tab = Store.OpenTab();
+		var log = OpenLog(tab);
+		var sent = await AppendNodesAsync(log, streamId, 1);
+		await AppendNodesAsync(log, streamId, 1);
+		var current = new EventReplicationState { LastSequenceFromMe = sent.SequenceId, };
+		using var replication = CreateReplication(log, new EventReplicationConfig(), new RememberedState(new EventReplicationState()), current);
+
+		await Assert.That(await replication.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.NotSafe);
+		await Assert.That(await tab.AnswerReleaseAsync()).IsFalse().Because("asked by another tab, it declines over the same edit");
+		await Assert.That(Store.Count).IsEqualTo(2);
+
+		current.LastSequenceFromMe = (await log.ReadStreamAsync(streamId).LastAsync()).SequenceId;
+		await Assert.That(await replication.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Cleared).Because("everything is acknowledged now");
+	}
+
+	[Test]
+	[Arguments(true)]
+	[Arguments(false)]
+	public async Task Should_keep_a_long_log_when_no_snapshot_can_come(bool offline)
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var last = await AppendNodesAsync(log, streamId, 3);
+		var config = new EventReplicationConfig { StreamId = streamId, StartFreshAfter = 2, RequestSnapshot = offline, Endpoint = "ws://127.0.0.1:1/", }; // nobody listens there
+		using var replication = CreateReplication(log, config, new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, }));
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(Store.Count).IsEqualTo(3);
+	}
+
+	/// <summary>One under way when the clear starts is seen by the check; one made after it waits, and lands behind the snapshot.</summary>
+	[Test]
+	public async Task Should_hold_its_own_edits_from_the_check_until_the_log_is_refilled()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		await AppendNodesAsync(log, streamId, 1);
+		var underWay = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		Store.BeforeNextAppend = () => underWay.Task;
+		var early = log.AppendAsync(NodeAdded(streamId, Guid.CreateVersion7(), Guid.NewGuid()));
+		Task? late = null;
+		var seen = 0;
+		var snapshot = new StreamSnapshotEvent { EventId = Guid.CreateVersion7(), CommandId = Guid.CreateVersion7(), StreamId = streamId, Header = new SnapshotBegin { SnapshotId = Guid.CreateVersion7(), StreamId = streamId, Watermark = Guid.CreateVersion7(), FormatVersion = 1, TimeBase = default!, Types = [], }, Chunks = [], };
+
+		var clearing = ((ISharedAppendStorage)log).ClearAloneAsync(new ClearRequest(TimeSpan.FromSeconds(1),
+			async _ =>
+			{
+				seen = await log.ReadStreamAsync(streamId).CountAsync();
+				late = log.AppendAsync(NodeAdded(streamId, Guid.CreateVersion7(), Guid.NewGuid()));
+				return true;
+			},
+			async _ =>
+			{
+				await Task.Delay(50);
+				await Assert.That(late!.IsCompleted).IsFalse();
+				await log.AppendAsync(snapshot);
+				return true;
+			}));
+		await Task.Delay(50);
+		await Assert.That(seen).IsEqualTo(0).Because("the check waits for the edit under way");
+		underWay.SetResult();
+
+		await Assert.That(await clearing).IsEqualTo(ClearOutcome.Cleared);
+		await early;
+		await late!;
+		await Assert.That(seen).IsEqualTo(2);
+		var events = await log.ReadStreamAsync(streamId).ToListAsync();
+		await Assert.That(events.Count).IsEqualTo(2);
+		await Assert.That(events[0] is StreamSnapshotEvent).IsTrue();
+	}
+
+	[Test]
+	public async Task Should_tell_a_tab_asked_twice_before_it_was_back()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		var released = CatchRelease(tabs.B);
+
+		await tabs.TabB.AnswerReleaseAsync();
+		await tabs.TabB.AnswerReleaseAsync();
+		tabs.TabB.ComeBack(true);
+
+		await Assert.That(await released.Task.WaitAsync(TimeSpan.FromSeconds(5))).IsTrue();
+		await Assert.That(await CatchRelease(tabs.B).Task.WaitAsync(TimeSpan.FromSeconds(5))).IsTrue().Because("a page that listens only now is told too");
+	}
+
+	/// <summary>The log is empty and the run ended: whatever fails after that, the page must hear that it has to reload.</summary>
+	[Test]
+	public async Task Should_answer_cleared_when_saving_the_state_after_the_wipe_fails()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var last = await AppendNodesAsync(log, streamId, 1);
+		using var replication = CreateReplication(log, new EventReplicationConfig { StreamId = streamId, }, new FailingState(Store), new EventReplicationState { LastSequenceFromMe = last.SequenceId, });
+
+		await Assert.That(await replication.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Cleared);
+	}
+
+	/// <summary>Refuses every save once the log is empty.</summary>
+	sealed class FailingState(SharedTailStore store) : IEventReplicationStateStore
+	{
+		public Task<EventReplicationState?> LoadAsync(Guid streamId, CancellationToken cancellationToken = default) => Task.FromResult<EventReplicationState?>(null);
+
+		public Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
+			=> store.Count == 0 ? Task.FromException(new IOException("the store is down")) : Task.CompletedTask;
+	}
+
 	/// <summary>The wipe at start over a log that cannot be listed asks nobody; the other tabs must still write nothing into the new log.</summary>
 	[Test]
 	public async Task Should_refuse_the_writes_of_a_tab_whose_log_was_wiped_without_asking()
@@ -477,8 +604,13 @@ public class SharedBrowserLogTests : TestsStateManagement
 	EventReplicationService CreateReplication(IEventLog log, Guid streamId, IEventReplicationStateStore remembered, int startFreshAfter, EventReplicationState? current = null)
 	{
 		var config = new EventReplicationConfig { StreamId = streamId, StartFreshAfter = startFreshAfter, };
-		return new EventReplicationService(Options.Create(config), log, current ?? new EventReplicationState(), new SbxNetworkSerializationService(ServiceProvider.GetRequiredService<ISbxSerializerFactory>()), config: config, stateStore: remembered);
+		var replication = CreateReplication(log, config, remembered, current);
+		replication.CanReachMasterAsync = _ => Task.FromResult(true); // there is none here
+		return replication;
 	}
+
+	EventReplicationService CreateReplication(IEventLog log, EventReplicationConfig config, IEventReplicationStateStore remembered, EventReplicationState? current = null)
+		=> new EventReplicationService(Options.Create(config), log, current ?? new EventReplicationState(), new SbxNetworkSerializationService(ServiceProvider.GetRequiredService<ISbxSerializerFactory>()), config: config, stateStore: remembered, snapshotFolding: new StreamSnapshotFolding());
 
 	/// <summary>Appends that many new nodes; the last one, stamped.</summary>
 	async Task<Event> AppendNodesAsync(IEventLog log, Guid streamId, int count)
@@ -629,7 +761,7 @@ public class SharedBrowserLogTests : TestsStateManagement
 				var letGo = !InUse;
 				if (letGo)
 				{
-					var back = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+					var back = _back ?? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously); // asked again before it was back: one answer for both
 					var request = new YieldRequest(back.Task);
 					foreach (var handler in YieldRequested?.GetInvocationList().Cast<Func<YieldRequest, Task>>() ?? [])
 					{

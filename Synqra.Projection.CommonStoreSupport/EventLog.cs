@@ -11,7 +11,7 @@ namespace Synqra;
 /// <see cref="ServerEventLog"/> keeps a client's proposal (commit order), <see cref="ClientEventLog"/> takes the next
 /// local stamp (arrival order). A stamp from another log is never kept: one log, one clock.
 /// </summary>
-public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage, ISharedAppendStorage
+public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWatermarks, IEventLookup, IEventIdIndex, IClearableAppendStorage, IPeerAppendStorage, ISharedAppendStorage, IEventStreamIndex
 {
 	readonly IAppendStorage<Event, (Guid Stream, Guid Sequence)> _inner;
 	readonly EventSequencer _sequencer;
@@ -43,15 +43,117 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		}
 	}
 
-	/// <summary>The storage's clear. A storage no other page or process shares has no other holder: it is cleared here, as the only one.</summary>
-	public async Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default)
+	// Under _gate. A clear under way: this holder's own appends wait until it is over, but for the snapshot that refills the log.
+	TaskCompletionSource? _clearing;
+	// Under _gate. The appends under way, and who waits for the last of them.
+	int _appending;
+	TaskCompletionSource? _drained;
+	readonly object _gate = new object();
+
+	/// <summary>
+	/// The storage's clear. A storage no other page or process shares has no other holder: it is cleared here, as the only one. This
+	/// holder's own appends to a shared one wait from here until the refill is over: none lands unseen between the safety check and the
+	/// clear, or ahead of the snapshot. Those under way are stored before the check. One clear at a time: a second is busy.
+	/// </summary>
+	public Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default)
+		=> _inner is ISharedAppendStorage shared ? ClearSharedAsync(shared, request, cancellationToken) : ClearUnsharedAsync(request, cancellationToken);
+
+	async Task<ClearOutcome> ClearSharedAsync(ISharedAppendStorage shared, ClearRequest request, CancellationToken cancellationToken)
+	{
+		var outcome = ClearOutcome.Busy;
+		var clearing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		bool first;
+		lock (_gate)
+		{
+			first = _clearing is null;
+			_clearing ??= clearing;
+		}
+		if (first)
+		{
+			try
+			{
+				outcome = await shared.ClearAloneAsync(request with { IsSafe = ct => IsSafeOnceDrainedAsync(request, ct) }, cancellationToken);
+			}
+			finally
+			{
+				lock (_gate)
+				{
+					_clearing = null;
+				}
+				clearing.TrySetResult();
+			}
+		}
+		return outcome;
+	}
+
+	async Task<bool> IsSafeOnceDrainedAsync(ClearRequest request, CancellationToken cancellationToken)
+	{
+		var drained = Task.CompletedTask;
+		lock (_gate)
+		{
+			if (_appending > 0)
+			{
+				_drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+				drained = _drained.Task;
+			}
+		}
+		await drained.WaitAsync(cancellationToken);
+		return await request.IsSafe(cancellationToken);
+	}
+
+	/// <summary>Runs an append once no clear is under way; the snapshot that refills a cleared log does not wait.</summary>
+	async Task AppendOutsideClearAsync(bool refills, Func<Task> append, CancellationToken cancellationToken)
+	{
+		var entered = false;
+		while (!entered)
+		{
+			var clearing = Task.CompletedTask;
+			lock (_gate)
+			{
+				entered = _clearing is null || refills;
+				if (entered)
+				{
+					_appending++;
+				}
+				else
+				{
+					clearing = _clearing!.Task;
+				}
+			}
+			await clearing.WaitAsync(cancellationToken);
+		}
+		try
+		{
+			await append();
+		}
+		finally
+		{
+			lock (_gate)
+			{
+				if (--_appending == 0)
+				{
+					_drained?.TrySetResult();
+				}
+			}
+		}
+	}
+
+	/// <summary>By the storage's keys when it can tell; otherwise from its events. One that drops the stream on read holds one stream, told as empty.</summary>
+	async IAsyncEnumerable<Guid> IEventStreamIndex.EnumerateStreamIdsAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+	{
+		var streams = _inner is IEventStreamIndex index
+			? index.EnumerateStreamIdsAsync(cancellationToken)
+			: _inner.GetAllAsync(default, cancellationToken).Select(ev => ev.StreamId).Distinct();
+		await foreach (var stream in streams)
+		{
+			yield return stream;
+		}
+	}
+
+	async Task<ClearOutcome> ClearUnsharedAsync(ClearRequest request, CancellationToken cancellationToken)
 	{
 		ClearOutcome outcome;
-		if (_inner is ISharedAppendStorage shared)
-		{
-			outcome = await shared.ClearAloneAsync(request, cancellationToken);
-		}
-		else if (await request.IsSafe(cancellationToken))
+		if (await request.IsSafe(cancellationToken))
 		{
 			await ClearAllAsync(cancellationToken);
 			outcome = ClearOutcome.Cleared;
@@ -136,7 +238,10 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 	/// <summary>Stamps <paramref name="item"/>'s sequence for this log and returns it.</summary>
 	protected abstract Guid Stamp(Event item, EventSequencer sequencer);
 
-	public async Task AppendAsync(Event item, CancellationToken cancellationToken = default)
+	public Task AppendAsync(Event item, CancellationToken cancellationToken = default)
+		=> AppendOutsideClearAsync(item is StreamSnapshotEvent, () => AppendOneAsync(item, cancellationToken), cancellationToken);
+
+	async Task AppendOneAsync(Event item, CancellationToken cancellationToken)
 	{
 		RequireStream(item);
 		await SeedAsync(item.StreamId, cancellationToken);
@@ -162,14 +267,19 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 					throw new InvalidOperationException("EventLog: a batch must belong to one stream.");
 				}
 			}
-			await SeedAsync(streamId, cancellationToken);
-			var stamps = new Guid[batch.Count];
-			for (var i = 0; i < batch.Count; i++)
-			{
-				stamps[i] = Stamp(batch[i], _sequencer);
-			}
-			await AppendStampedAsync(streamId, batch, stamps, () => _inner.AppendBatchAsync(batch, cancellationToken));
+			await AppendOutsideClearAsync(refills: false, () => AppendRunAsync(streamId, batch, cancellationToken), cancellationToken);
 		}
+	}
+
+	async Task AppendRunAsync(Guid streamId, IReadOnlyList<Event> batch, CancellationToken cancellationToken)
+	{
+		await SeedAsync(streamId, cancellationToken);
+		var stamps = new Guid[batch.Count];
+		for (var i = 0; i < batch.Count; i++)
+		{
+			stamps[i] = Stamp(batch[i], _sequencer);
+		}
+		await AppendStampedAsync(streamId, batch, stamps, () => _inner.AppendBatchAsync(batch, cancellationToken));
 	}
 
 	/// <summary>Runs the insert; its stamps are resolved whatever happens, committed only when it returned.</summary>
