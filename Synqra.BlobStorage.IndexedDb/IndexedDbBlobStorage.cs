@@ -35,7 +35,22 @@ internal class IndexedDbBlobStorage<TKey> :
 	// The stream a pinned instance serves is known at construction, so only opening the database is
 	// deferred: the storage graph is built early (host start), but the first read/write happens once
 	// the app is interactive. See InitializeAsync.
-	private readonly Lazy<Task> _initTask;
+	private Task? _opening;
+
+	// The database, opened by the first call. An open that failed is tried again by the next call: the script gives up on a
+	// database another page holds for too long, and that must not leave this storage broken until the page is reloaded.
+	private Task Opened
+	{
+		get
+		{
+			var opening = _opening;
+			if (opening is null || opening.IsFaulted || opening.IsCanceled)
+			{
+				_opening = opening = AsyncInvoker.InvokeAsync(InitializeAsync());
+			}
+			return opening;
+		}
+	}
 
 	// The path each metadata key was made from, kept until its record is written: it goes beside the blob as its JSON.
 	private readonly System.Collections.Concurrent.ConcurrentDictionary<TKey, string> _metadataPaths = new();
@@ -61,7 +76,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	/// <remarks>The wait runs in the page's script, which the token does not reach; the safety check and the refill take it.</remarks>
 	public async Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		var outcome = ClearOutcome.Busy;
 		var handle = await _indexedDbInterop.AcquireAloneAsync(_databaseName, _options.ObjectStoreName, (int)Math.Ceiling(request.Wait.TotalMilliseconds));
 		if (handle is not null)
@@ -151,7 +166,6 @@ internal class IndexedDbBlobStorage<TKey> :
 		_databaseName = ComposeDatabaseName(options.DatabaseName, streamPin, storeName);
 		_peerAppendListener = DotNetObjectReference.Create(new IndexedDbPeerAppendListener(() => PeerAppended?.Invoke()));
 		_sharedListener = DotNetObjectReference.Create(new IndexedDbSharedListener(AnswerYieldAsync, CompleteYield));
-		_initTask = new Lazy<Task>(() => AsyncInvoker.InvokeAsync(InitializeAsync()));
 	}
 
 	// A stream_id is a security boundary: the database name that physically isolates one stream's records from another's
@@ -173,7 +187,7 @@ internal class IndexedDbBlobStorage<TKey> :
 
 	public async ValueTask<byte[]> ReadBlobAsync(TKey key, CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		var blob = await FindUpgradeMarkAsync(key) ?? await _indexedDbInterop.GetBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key));
 		if (blob is null)
 		{
@@ -185,7 +199,7 @@ internal class IndexedDbBlobStorage<TKey> :
 
 	public async ValueTask<byte[]?> FindBlobAsync(TKey key, CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		return await FindUpgradeMarkAsync(key) ?? await _indexedDbInterop.GetBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key));
 	}
 
@@ -223,7 +237,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	// A metadata record shows its path in the record's JSON, so DevTools reads ".schemas/0" beside a key that says nothing.
 	public async ValueTask WriteBlobAsync(TKey key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		_metadataPaths.TryGetValue(key, out var path);
 		// Either copy of the record (the second is kept under the path with "~" after it).
 		if (path is not null
@@ -247,13 +261,13 @@ internal class IndexedDbBlobStorage<TKey> :
 
 	public async ValueTask WriteBlobAsync(TKey key, ReadOnlyMemory<byte> blob, string json, CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		await _indexedDbInterop.AddBlobAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key), blob, json);
 	}
 
 	public async ValueTask<TKey> ReadTailAsync(Guid? partition = null, CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		var tail = await _indexedDbInterop.GetTailKeyAsync(_databaseName, _options.ObjectStoreName, _storeName, PartitionTextOf(partition));
 		return tail is null ? default! : _getKeyFromText(tail);
 	}
@@ -263,7 +277,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	// other tabs are told (PeerAppended there).
 	public async ValueTask<TailAppendResult> AppendAtTailAsync(TKey key, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, TKey expectedTail, CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		var expectedTailText = Equals(expectedTail, default(TKey)) ? null : _getKeyFromItem(expectedTail);
 		// The tail checked is the key's own partition's.
 		var partitionText = key is ValueTuple<Guid, Guid> filed ? PartitionTextOf(filed.Item1) : null;
@@ -277,7 +291,7 @@ internal class IndexedDbBlobStorage<TKey> :
 		IReadOnlyList<TailAppendResult> results = [];
 		if (records.Count > 0)
 		{
-			await _initTask.Value;
+			await Opened;
 			var expectedTailText = Equals(expectedTail, default(TKey)) ? null : _getKeyFromItem(expectedTail);
 			var partitionText = records[0].Key is ValueTuple<Guid, Guid> filed ? PartitionTextOf(filed.Item1) : null;
 			var outcomes = await _indexedDbInterop.AppendBatchAtTailAsync(
@@ -308,13 +322,13 @@ internal class IndexedDbBlobStorage<TKey> :
 
 	public async ValueTask DeleteBlobAsync(TKey key, CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		await _indexedDbInterop.DeleteAsync(_databaseName, _options.ObjectStoreName, _storeName, _getKeyFromItem(key));
 	}
 
 	public async IAsyncEnumerable<TKey> EnumerateKeysAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		var partitionText = PartitionTextOf(partition);
 		var (currentFrom, fromExclusive) = StartOf(partitionText, after);
 		const int pageSize = 1024;
@@ -336,7 +350,7 @@ internal class IndexedDbBlobStorage<TKey> :
 
 	public async IAsyncEnumerable<(TKey Key, byte[] Blob)> EnumerateBlobsAsync(Guid? partition = null, TKey? after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		var partitionText = PartitionTextOf(partition);
 		var (currentFrom, fromExclusive) = StartOf(partitionText, after);
 		const int pageSize = 512;
@@ -412,7 +426,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	/// <summary>The store's unique tags, a page of keys per transaction; the module keeps them under "{store}#tag".</summary>
 	public async IAsyncEnumerable<string> EnumerateTagsAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		const int pageSize = 4096;
 		var tagStore = _storeName + "#tag";
 		string? currentFrom = null;
@@ -436,7 +450,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	// partitions blob kinds within the per-stream database). Used by resync recovery.
 	public async Task ClearAllAsync(CancellationToken cancellationToken = default)
 	{
-		await _initTask.Value;
+		await Opened;
 		await _indexedDbInterop.ClearStoreAsync(_databaseName, _options.ObjectStoreName, _storeName);
 	}
 
@@ -454,7 +468,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	{
 		_peerAppendListener.Dispose();
 		_sharedListener.Dispose();
-		if (!_initTask.IsValueCreated)
+		if (_opening is null)
 		{
 			// Never used → no database was ever opened, so there is nothing to close.
 			return;
@@ -462,7 +476,7 @@ internal class IndexedDbBlobStorage<TKey> :
 
 		try
 		{
-			await _initTask.Value;
+			await Opened;
 		}
 		catch
 		{

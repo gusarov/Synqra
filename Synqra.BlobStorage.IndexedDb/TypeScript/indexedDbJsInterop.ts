@@ -174,6 +174,7 @@ class DatabaseHold {
     private answering: Promise<boolean> | null = null; // the answer to a request to let go, while it is worked out: true, busy
     private owesAnswer = false; // the storage let go, and has not heard yet whether the database was cleared
     private toldStale = false;
+    private backAt = 0; // when the page last came back from being away
     private readonly channel: BroadcastChannel | null;
 
     constructor(readonly databaseName: string, readonly objectStoreName: string) {
@@ -291,6 +292,7 @@ class DatabaseHold {
 
     resume(): void {
         if (this.phase === "away") {
+            this.backAt = Date.now();
             this.wait();
         }
     }
@@ -311,18 +313,29 @@ class DatabaseHold {
         return new Error(`Synqra: this page closed ${this.databaseName}; what still waited to be written was not stored.`);
     }
 
-    // Resolves in a phase that lets a write go on; rejects once closed, or when the time is over.
-    whenUsable(milliseconds = waitMilliseconds): Promise<void> {
+    // Resolves in a phase that lets a write go on; rejects once closed, or when the time is over. Time away does not count unless
+    // asked: a frozen page could do nothing with it, and what waited through the freeze has the whole time again once the page is back.
+    whenUsable(milliseconds = waitMilliseconds, awayCounts = false): Promise<void> {
         return new Promise<void>((resolve, reject) => {
             if (this.usable) {
                 resolve();
             } else if (this.phase === "closed") {
                 reject(this.closedError());
             } else {
-                const timer = setTimeout(() => {
-                    this.waiters.delete(waiter);
-                    reject(new Error(`Synqra: ${this.databaseName} was not to be had within ${milliseconds} ms (${this.phase}); nothing was written.`));
-                }, milliseconds);
+                const started = Date.now();
+                let timer: ReturnType<typeof setTimeout>;
+                const end = () => {
+                    const left = Math.max(started, this.backAt) + milliseconds - Date.now();
+                    if (!awayCounts && this.phase === "away") {
+                        timer = setTimeout(end, milliseconds);
+                    } else if (!awayCounts && left > 0) {
+                        timer = setTimeout(end, left);
+                    } else {
+                        this.waiters.delete(waiter);
+                        reject(new Error(`Synqra: ${this.databaseName} was not to be had within ${milliseconds} ms (${this.phase}); nothing was written.`));
+                    }
+                };
+                timer = setTimeout(end, milliseconds);
                 const waiter: Waiter = {
                     go: () => { clearTimeout(timer); resolve(); },
                     fail: error => { clearTimeout(timer); reject(error); },
@@ -333,9 +346,8 @@ class DatabaseHold {
     }
 
     async write<T>(write: () => Promise<T>): Promise<T> {
-        const until = Date.now() + waitMilliseconds;
         while (!this.usable) {
-            await this.whenUsable(Math.max(0, until - Date.now())); // looked at again: the phase may change before this goes on
+            await this.whenUsable(); // looked at again: the phase may change before this goes on
         }
         if (this.stale) {
             throw new Error(staleMessage);
@@ -373,7 +385,8 @@ class DatabaseHold {
     // no answer, the lock tells it. Requests that come together get one answer: the storage is asked once.
     private async hear(message: ReleaseMessage): Promise<void> {
         if (message?.kind === "cleared") {
-            if (this.phase === "holding" && this.epoch !== null && message.epoch !== undefined && message.epoch > this.epoch) {
+            const moved = this.epoch === null || (message.epoch !== undefined && message.epoch > this.epoch); // no count read: it cannot tell
+            if (this.phase === "holding" && moved) {
                 this.markCleared(); // in any other phase it compares the count before it writes again
             }
         } else if (message?.kind === "release-requested" && message.id) {
@@ -390,12 +403,29 @@ class DatabaseHold {
         if (this.phase === "checking") {
             await this.whenUsable().catch(() => undefined); // closed, or away for long: looked at below
         }
+        if (this.phase === "holding" && this.epoch === null) {
+            await this.learnEpoch();
+        }
         const visible = typeof document !== "undefined" && !document.hidden;
         let busy = this.phase === "asking" || this.phase === "alone";
         if (this.phase === "holding") {
-            busy = this.writes > 0 || (visible && Date.now() - lastInput < inUseMilliseconds) || await this.storageDeclines();
+            busy = this.epoch === null || this.writes > 0 || (visible && Date.now() - lastInput < inUseMilliseconds) || await this.storageDeclines();
         }
         return busy;
+    }
+
+    // The count this page's copy belongs to, read while the page still holds the lock: it lets go only once it has one to compare
+    // when it is back, or it could not tell a cleared database from a kept one.
+    private async learnEpoch(): Promise<void> {
+        const turn = this.turn;
+        try {
+            const now = await readEpoch(this.databaseName, this.objectStoreName);
+            if (turn === this.turn && this.epoch === null) {
+                this.epoch = now;
+            }
+        } catch (error) {
+            console.error(`Synqra: the reset count of ${this.databaseName} could not be read; this page keeps the database.`, error);
+        }
     }
 
     private async storageDeclines(): Promise<boolean> {
@@ -425,7 +455,7 @@ class DatabaseHold {
     // hold; null when a page is busy, the time is over, or nobody can be asked.
     async acquireAlone(milliseconds: number): Promise<string | null> {
         const until = Date.now() + milliseconds;
-        await this.whenUsable(milliseconds).catch(() => undefined); // null below
+        await this.whenUsable(milliseconds, true).catch(() => undefined); // null below
         let handle: string | null = null;
         if (this.phase === "holding" && !this.stale && this.channel && hasLocks()) {
             const turn = this.turn;
@@ -527,12 +557,11 @@ class DatabaseHold {
         this.wake();
     }
 
-    // False when this page no longer holds the lock alone: nothing was cleared.
+    // False when this page no longer holds the lock alone, at the call or once the clear's transaction began: nothing was cleared.
     async clearAlone(storeName: string, handle: string): Promise<boolean> {
-        const cleared = this.phase === "alone" && this.alone?.id === handle;
+        let cleared = this.phase === "alone" && this.alone?.id === handle;
         if (cleared) {
-            this.alone!.clearing = true;
-            await this.wipe(storeName);
+            cleared = await this.wipe(storeName, this.turn);
         }
         return cleared;
     }
@@ -545,22 +574,33 @@ class DatabaseHold {
 
     // The wipe of a log that cannot be used: it asks no other page, but they write nothing after it (see ifNotCleared).
     async wipeUnasked(storeName: string): Promise<void> {
-        await this.write(() => this.wipe(storeName));
+        await this.write(() => this.wipe(storeName, null));
         this.channel?.postMessage({ kind: "cleared", epoch: this.epoch });
     }
 
     // Deletes the store's records and tags and moves the reset count, in one transaction; this page goes on with the emptied store.
-    private async wipe(storeName: string): Promise<void> {
+    // Given a turn, it deletes only while that turn lasts, looked at inside the transaction: opening the database may take long, and
+    // a page that lost the lock meanwhile would clear what the others write. Once the transaction runs, a page that takes the lock
+    // reads the count behind it. False when nothing was deleted.
+    private async wipe(storeName: string, turn: number | null): Promise<boolean> {
         const opened = await connect(this.databaseName, this.objectStoreName);
         const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
         const collection = transaction.objectStore(opened.objectStoreName);
+        let wiped = false;
         ifNotCleared(this.databaseName, transaction, collection, now => {
-            collection.delete(storeRange(storeName));
-            collection.delete(storeRange(`${storeName}${tagSuffix}`)); // its tags too, or a resync could not append the same events again
-            collection.put({ compoundKey: epochKey, storeName: epochKey, keyText: "", bin: new Uint8Array(0), json: String(now + 1) });
-            transaction.addEventListener("complete", () => { this.epoch = now + 1; }); // before any later transaction of this page runs
+            if (turn === null || turn === this.turn) {
+                wiped = true;
+                if (this.alone) {
+                    this.alone.clearing = true;
+                }
+                collection.delete(storeRange(storeName));
+                collection.delete(storeRange(`${storeName}${tagSuffix}`)); // its tags too, or a resync could not append the same events again
+                collection.put({ compoundKey: epochKey, storeName: epochKey, keyText: "", bin: new Uint8Array(0), json: String(now + 1) });
+                transaction.addEventListener("complete", () => { this.epoch = now + 1; }); // before any later transaction of this page runs
+            }
         });
         await completion(transaction);
+        return wiped;
     }
 }
 

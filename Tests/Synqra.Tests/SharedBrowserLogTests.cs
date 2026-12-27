@@ -453,6 +453,33 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(await CatchRelease(tabs.B).Task.WaitAsync(TimeSpan.FromSeconds(5))).IsTrue().Because("a page that listens only now is told too");
 	}
 
+	/// <summary>The clear's time is over while the store is being emptied: the log is empty all the same, so the load takes the snapshot.</summary>
+	[Test]
+	public async Task Should_start_fresh_when_the_time_ran_out_while_the_log_was_emptied()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var last = await AppendNodesAsync(log, streamId, 3);
+		var remembered = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, ServerWatermark = Guid.CreateVersion7(), });
+		var node = remembered.Saved!.MyNodeId;
+		using var replication = CreateReplication(log, streamId, remembered, startFreshAfter: 2);
+		replication.ReleaseWait = TimeSpan.FromMilliseconds(50);
+		replication.RefillWait = TimeSpan.FromMilliseconds(300);
+		((EventLog)log).HoldLimit = TimeSpan.FromSeconds(3); // enough for the check, even on a loaded machine
+		Store.BeforeClear = limit =>
+		{
+			var over = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			limit.Register(() => over.TrySetResult());
+			return over.Task;
+		};
+
+		await Assert.That(await replication.StartFreshIfLongAsync()).IsTrue();
+
+		await Assert.That(await log.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(0);
+		await Assert.That(remembered.Saved!.ServerWatermark).IsEqualTo(default(Guid)).Because("the next HELLO asks for the snapshot");
+		await Assert.That(remembered.Saved.MyNodeId).IsEqualTo(node);
+	}
+
 	/// <summary>The log is empty and the run ended: whatever fails after that, the page must hear that it has to reload.</summary>
 	[Test]
 	public async Task Should_answer_cleared_when_saving_the_state_after_the_wipe_fails()
@@ -722,6 +749,7 @@ public class SharedBrowserLogTests : TestsStateManagement
 
 		public Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
 		{
+			cancellationToken.ThrowIfCancellationRequested(); // as a store over real storage does
 			Saved = state;
 			Saves++;
 			return Task.CompletedTask;
@@ -752,6 +780,9 @@ public class SharedBrowserLogTests : TestsStateManagement
 		readonly HashSet<string> _tags = [];
 
 		readonly List<Tab> _tabs = [];
+
+		/// <summary>Runs before a hold alone empties the store, given the clear's token; the emptying takes none, as the page's script takes none.</summary>
+		public Func<CancellationToken, Task>? BeforeClear { get; set; }
 
 		/// <summary>The tabs open now, in the order they were opened.</summary>
 		public IReadOnlyList<Tab> Tabs
@@ -1018,6 +1049,7 @@ public class SharedBrowserLogTests : TestsStateManagement
 					}
 					else
 					{
+						await (BeforeClear?.Invoke(cancellationToken) ?? Task.CompletedTask);
 						await ClearAllAsync();
 						reset = true;
 						outcome = ClearOutcome.Cleared;

@@ -1876,7 +1876,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					}
 					else
 					{
-						kept = await clearing == ClearOutcome.NotSafe ? "kept, an event came after the last one the master acknowledged" : "kept, another page is using it";
+						var outcome = await clearing;
+						cleared = outcome == ClearOutcome.Cleared; // emptied, though its refill never began
+						kept = cleared ? null : outcome == ClearOutcome.NotSafe ? "kept, an event came after the last one the master acknowledged" : "kept, another page is using it";
 					}
 				}
 				EmergencyLog.Default.Stage($"replication: the local log holds over {_config.StartFreshAfter} events: {kept ?? "cleared, this load takes the master's snapshot"}");
@@ -1900,7 +1902,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>After the clear, still holding the log alone: true once this run stored the snapshot, false when it cannot or after 10 s.</summary>
 	async Task<bool> RefillFreshAsync(Guid nodeId, TaskCompletionSource emptied, CancellationToken cancellationToken)
 	{
-		await SaveFreshStateAsync(nodeId, cancellationToken); // the clear took the first one where the state lives beside the log
+		await SaveFreshStateAsync(nodeId, CancellationToken.None); // the clear took the first one where the state lives beside the log; not given up, the log is empty whatever the time
 		emptied.TrySetResult();
 		bool refilled;
 		try
