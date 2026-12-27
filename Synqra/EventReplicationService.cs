@@ -1642,7 +1642,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 		else if (outcome == ClearOutcome.NotSafe)
 		{
-			throw new InvalidOperationException("The local log was not wiped: it holds edits the server has not answered yet, made in this page or in another one. It is kept until the server does.");
+			throw new InvalidOperationException("The local log was not wiped: it holds edits the server has not answered, made in this page or in another one, or that cannot be read.");
 		}
 	}
 
@@ -1712,8 +1712,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 		catch (SbxDeserializationException ex)
 		{
-			// Tolerable: what cannot be read can never be sent, and a Force Resync is the way out of such a log. Any other failure stops it.
-			EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} holds a record this build cannot read; it does not hold a resync up.");
+			// It may be an edit the master never had: dropping it is the person's choice, not this service's.
+			EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} holds a record this build cannot read after the last one the master acknowledged; the log is kept.");
+			unanswered = true;
 		}
 		return unanswered;
 	}

@@ -239,9 +239,9 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4);
 	}
 
-	/// <summary>What cannot be read can never be sent: the person's Force Resync is the way out, and a fresh start nobody asked for is not.</summary>
+	/// <summary>It may be an edit the master never had, so nothing drops it silently; one the master acknowledged holds nothing up.</summary>
 	[Test]
-	public async Task Should_clear_a_log_it_cannot_read_only_when_a_resync_is_asked_for()
+	public async Task Should_keep_a_log_whose_unacknowledged_end_it_cannot_read()
 	{
 		var streamId = Guid.NewGuid();
 		var tabs = await OpenTwoTabsAsync(streamId);
@@ -250,8 +250,29 @@ public class SharedBrowserLogTests : TestsStateManagement
 
 		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
 		await Assert.That(Store.Count).IsEqualTo(4);
-		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Cleared);
-		await Assert.That(Store.Count).IsEqualTo(0);
+		tabs.TabB.Close(); // it declines over the same record
+		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.NotSafe);
+		await Assert.That(Store.Count).IsEqualTo(4);
+
+		var last = await AppendNodesAsync(tabs.LogA, streamId, 1);
+		using var acknowledged = CreateReplication(tabs.LogA, streamId, tabs.StateA, startFreshAfter: 0, new EventReplicationState { LastSequenceFromMe = last.SequenceId, });
+		await Assert.That(await acknowledged.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Cleared).Because("the damaged record is before the acknowledged one");
+	}
+
+	/// <summary>The wipe at start over a log that cannot be listed asks nobody; the other tabs must still write nothing into the new log.</summary>
+	[Test]
+	public async Task Should_refuse_the_writes_of_a_tab_whose_log_was_wiped_without_asking()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		var released = CatchRelease(tabs.B);
+
+		await ((IClearableAppendStorage)tabs.LogA).ClearAllAsync();
+
+		await Assert.That(await released.Task.WaitAsync(TimeSpan.FromSeconds(5))).IsTrue();
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await AppendNodesAsync(tabs.LogB, streamId, 1));
+		await AppendNodesAsync(tabs.LogA, streamId, 1);
+		await Assert.That(Store.Count).IsEqualTo(1);
 	}
 
 	[Test]
@@ -512,6 +533,18 @@ public class SharedBrowserLogTests : TestsStateManagement
 
 		readonly List<Tab> _tabs = [];
 
+		/// <summary>The tabs open now, in the order they were opened.</summary>
+		public IReadOnlyList<Tab> Tabs
+		{
+			get
+			{
+				lock (_tabs)
+				{
+					return [.. _tabs];
+				}
+			}
+		}
+
 		/// <summary>A tab's own connection to the store: it hears of the other tabs' appends, as tabs over one IndexedDB do.</summary>
 		public Tab OpenTab()
 		{
@@ -521,6 +554,19 @@ public class SharedBrowserLogTests : TestsStateManagement
 				_tabs.Add(tab);
 			}
 			return tab;
+		}
+
+		async Task TellClearedAsync(Tab wiper)
+		{
+			Tab[] others;
+			lock (_tabs)
+			{
+				others = [.. _tabs.Where(tab => tab != wiper)];
+			}
+			foreach (var tab in others)
+			{
+				await tab.HearClearedAsync();
+			}
 		}
 
 		void Forget(Tab tab)
@@ -663,6 +709,17 @@ public class SharedBrowserLogTests : TestsStateManagement
 			{
 				await WaitWritableAsync();
 				await store.ClearAllAsync();
+				await store.TellClearedAsync(this);
+			}
+
+			/// <summary>Another tab cleared the store and asked nobody: this one writes nothing more, and hears so.</summary>
+			public async Task HearClearedAsync()
+			{
+				_stale = true;
+				foreach (var handler in YieldRequested?.GetInvocationList().Cast<Func<YieldRequest, Task>>() ?? [])
+				{
+					await handler(new YieldRequest(Task.FromResult(true)));
+				}
 			}
 
 			public void Dispose()
