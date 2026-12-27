@@ -171,6 +171,12 @@ public class BlobAppendStorage<T, TKey> : IAppendStorage<T, TKey>, IClearableApp
 			throw new NotSupportedException($"{_blobStorage.GetType().Name} does not support clearing — only implementations of IClearableBlobStorage do.");
 		}
 		await clearable.ClearAllAsync(cancellationToken);
+		ForgetStored();
+	}
+
+	/// <summary>The store was emptied, here or by the blob store itself: nothing kept of what it held is served or pointed at again.</summary>
+	protected void ForgetStored()
+	{
 		// The attached-objects cache would otherwise keep serving these same in-memory
 		// instances back out of GetAllAsync/GetAsync even though the backing store is empty.
 		_attachedObjectsById.Clear();

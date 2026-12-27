@@ -77,11 +77,32 @@ public class IndexedDbJsInterop : IAsyncDisposable
 		return await module.InvokeAsync<string[]>("appendBatchAtTail", databaseName, objectStoreName, storeName, keyTexts, blobs, jsons, uniqueTags, expectedTailText, partitionText);
 	}
 
-	/// <summary>Whether a page other than this one holds the database open now (a shared Web Lock each opening page holds).</summary>
-	public async Task<bool> IsOpenElsewhereAsync(string databaseName)
+	/// <summary>Holds the database's lock alone once every other page let go within the wait; the hold's handle, or null when given up (see acquireAlone).</summary>
+	public async Task<string?> AcquireAloneAsync(string databaseName, string objectStoreName, int waitMilliseconds)
 	{
 		var module = await _moduleTask.Value;
-		return await module.InvokeAsync<bool>("isOpenElsewhere", databaseName);
+		return await module.InvokeAsync<string?>("acquireAlone", databaseName, objectStoreName, waitMilliseconds);
+	}
+
+	/// <summary>While holding it alone: the store's records and tags go, and the database's reset count moves. False when the hold was given up.</summary>
+	public async Task<bool> ClearAloneAsync(string databaseName, string objectStoreName, string storeName, string handle)
+	{
+		var module = await _moduleTask.Value;
+		return await module.InvokeAsync<bool>("clearAlone", databaseName, objectStoreName, storeName, handle);
+	}
+
+	/// <summary>Ends a hold alone: this page holds the lock shared again.</summary>
+	public async Task ReleaseAloneAsync(string databaseName, string handle)
+	{
+		var module = await _moduleTask.Value;
+		await module.InvokeVoidAsync("releaseAlone", databaseName, handle);
+	}
+
+	/// <summary>From now on <paramref name="listener"/> answers other pages' requests to clear the database, and hears the outcome.</summary>
+	public async Task ListenForYieldRequestsAsync(string databaseName, string objectStoreName, DotNetObjectReference<IndexedDbSharedListener> listener)
+	{
+		var module = await _moduleTask.Value;
+		await module.InvokeVoidAsync("listenForYieldRequests", databaseName, objectStoreName, listener);
 	}
 
 	/// <summary>From now on <paramref name="listener"/> is told of every append another tab makes to the store (see appendAtTail).</summary>

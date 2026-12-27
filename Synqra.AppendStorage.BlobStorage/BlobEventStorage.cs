@@ -31,9 +31,55 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 		_shared = blobStorage as ISharedBlobStorage;
 	}
 
-	/// <summary>The blob store's answer when it can tell; a store that cannot is taken as shared.</summary>
-	public Task<bool> IsOpenElsewhereAsync(CancellationToken cancellationToken = default)
-		=> _shared?.IsOpenElsewhereAsync(cancellationToken) ?? Task.FromResult(true);
+	/// <summary>
+	/// The blob store's clear; what this layer keeps of the log goes with it. A blob store no other page or process shares has no other
+	/// holder: it is cleared here, as the only one.
+	/// </summary>
+	public async Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default)
+	{
+		ClearOutcome outcome;
+		if (_shared is not null)
+		{
+			outcome = await _shared.ClearAloneAsync(request with { Refill = ct => RefillAsync(request, ct) }, cancellationToken);
+		}
+		else if (await request.IsSafe(cancellationToken))
+		{
+			await ClearAllAsync(cancellationToken);
+			outcome = ClearOutcome.Cleared;
+			await request.Refill(cancellationToken);
+		}
+		else
+		{
+			outcome = ClearOutcome.NotSafe;
+		}
+		return outcome;
+	}
+
+	/// <summary>Runs after the blob store's clear: nothing kept of the old log is served or pointed at by the refill.</summary>
+	Task<bool> RefillAsync(ClearRequest request, CancellationToken cancellationToken)
+	{
+		ForgetStored();
+		return request.Refill(cancellationToken);
+	}
+
+	/// <summary>The blob store's own request when another holder wants to clear it; otherwise never raised.</summary>
+	public event Func<YieldRequest, Task>? YieldRequested
+	{
+		add
+		{
+			if (_shared is not null)
+			{
+				_shared.YieldRequested += value;
+			}
+		}
+		remove
+		{
+			if (_shared is not null)
+			{
+				_shared.YieldRequested -= value;
+			}
+		}
+	}
 
 	/// <summary>The blob store's own signal when several writers share it (tabs over one IndexedDB); otherwise never raised.</summary>
 	public event Action? PeerAppended

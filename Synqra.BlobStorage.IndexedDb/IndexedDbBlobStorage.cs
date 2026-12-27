@@ -3,6 +3,7 @@ using Microsoft.JSInterop;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Synqra;
+using Synqra.AppendStorage;
 using Synqra.BlobStorage;
 
 namespace Synqra.BlobStorage.IndexedDb;
@@ -43,13 +44,91 @@ internal class IndexedDbBlobStorage<TKey> :
 	// What the page's script calls when another tab appended to this store.
 	private readonly DotNetObjectReference<IndexedDbPeerAppendListener> _peerAppendListener;
 
+	// What the page's script calls when another page asks to clear the database, and once this page has it again.
+	private readonly DotNetObjectReference<IndexedDbSharedListener> _sharedListener;
+
+	// This page let go for another page's clear: completes once it has the database again, true when it was cleared.
+	private TaskCompletionSource<bool>? _yielded;
+
+	/// <inheritdoc />
+	public event Func<YieldRequest, Task>? YieldRequested;
+
 	/// <inheritdoc />
 	public event Action? PeerAppended;
 
 	public bool WantsJsonMirror => _options.PopulateDebugJson;
 
 	/// <inheritdoc />
-	public Task<bool> IsOpenElsewhereAsync(CancellationToken cancellationToken = default) => _indexedDbInterop.IsOpenElsewhereAsync(_databaseName);
+	/// <remarks>The wait runs in the page's script, which the token does not reach; the safety check and the refill take it.</remarks>
+	public async Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default)
+	{
+		await _initTask.Value;
+		var outcome = ClearOutcome.Busy;
+		var handle = await _indexedDbInterop.AcquireAloneAsync(_databaseName, _options.ObjectStoreName, (int)Math.Ceiling(request.Wait.TotalMilliseconds));
+		if (handle is not null)
+		{
+			try
+			{
+				if (!await request.IsSafe(cancellationToken))
+				{
+					outcome = ClearOutcome.NotSafe;
+				}
+				else if (await _indexedDbInterop.ClearAloneAsync(_databaseName, _options.ObjectStoreName, _storeName, handle)) // false: given up on freeze
+				{
+					outcome = ClearOutcome.Cleared;
+					await request.Refill(cancellationToken);
+				}
+			}
+			finally
+			{
+				await _indexedDbInterop.ReleaseAloneAsync(_databaseName, handle);
+			}
+		}
+		return outcome;
+	}
+
+	/// <summary>Another page asks to clear the database: every handler answers in turn. True when one declined.</summary>
+	async Task<bool> AnswerYieldAsync()
+	{
+		var wasReset = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		var request = new YieldRequest(wasReset.Task);
+		foreach (var handler in YieldRequested?.GetInvocationList().Cast<Func<YieldRequest, Task>>() ?? [])
+		{
+			await handler(request);
+		}
+		if (request.IsDeclined)
+		{
+			wasReset.TrySetResult(false);
+		}
+		else
+		{
+			_yielded = wasReset;
+		}
+		return request.IsDeclined;
+	}
+
+	/// <summary>This page has the database again; cleared meanwhile, it writes nothing more. A reset found on coming back from a freeze is told as a request already answered.</summary>
+	void CompleteYield(bool wasReset)
+	{
+		var yielded = Interlocked.Exchange(ref _yielded, null);
+		if (yielded is not null)
+		{
+			yielded.TrySetResult(wasReset);
+		}
+		else if (wasReset)
+		{
+			_ = AsyncInvoker.InvokeAsync(TellResetAsync()); // failures are logged there
+		}
+	}
+
+	async Task TellResetAsync()
+	{
+		var request = new YieldRequest(Task.FromResult(true));
+		foreach (var handler in YieldRequested?.GetInvocationList().Cast<Func<YieldRequest, Task>>() ?? [])
+		{
+			await handler(request);
+		}
+	}
 
 	public IndexedDbBlobStorage(
 		  IndexedDbJsInterop jsInterop
@@ -67,6 +146,7 @@ internal class IndexedDbBlobStorage<TKey> :
 		_options = options;
 		_databaseName = ComposeDatabaseName(options.DatabaseName, streamPin, storeName);
 		_peerAppendListener = DotNetObjectReference.Create(new IndexedDbPeerAppendListener(() => PeerAppended?.Invoke()));
+		_sharedListener = DotNetObjectReference.Create(new IndexedDbSharedListener(AnswerYieldAsync, CompleteYield));
 		_initTask = new Lazy<Task>(() => AsyncInvoker.InvokeAsync(InitializeAsync()));
 	}
 
@@ -84,6 +164,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	{
 		await _indexedDbInterop.InitializeAsync(_databaseName, _options.ObjectStoreName);
 		await _indexedDbInterop.ListenForPeerAppendsAsync(_databaseName, _storeName, _peerAppendListener);
+		await _indexedDbInterop.ListenForYieldRequestsAsync(_databaseName, _options.ObjectStoreName, _sharedListener);
 	}
 
 	public async ValueTask<byte[]> ReadBlobAsync(TKey key, CancellationToken cancellationToken = default)
@@ -358,6 +439,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	public void Dispose()
 	{
 		_peerAppendListener.Dispose();
+		_sharedListener.Dispose();
 	}
 
 	// Closing the stream's database is the graceful-stop half of a re-login switch: release this
@@ -367,6 +449,7 @@ internal class IndexedDbBlobStorage<TKey> :
 	public async ValueTask DisposeAsync()
 	{
 		_peerAppendListener.Dispose();
+		_sharedListener.Dispose();
 		if (!_initTask.IsValueCreated)
 		{
 			// Never used → no database was ever opened, so there is nothing to close.

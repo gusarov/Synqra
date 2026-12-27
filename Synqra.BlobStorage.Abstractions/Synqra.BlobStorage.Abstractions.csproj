@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Synqra.Model\Synqra.Model.csproj" /><!-- SynqraGuids: the metadata-key namespace -->
+    <ProjectReference Include="..\Synqra.AppendStorage.Abstractions\Synqra.AppendStorage.Abstractions.csproj" /><!-- ClearRequest, ClearOutcome, YieldRequest: one set for both layers -->
   </ItemGroup>
 
 </Project>

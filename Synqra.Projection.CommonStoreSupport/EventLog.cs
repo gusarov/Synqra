@@ -43,9 +43,45 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		}
 	}
 
-	/// <summary>The storage's answer when it can tell; a storage that cannot is taken as shared.</summary>
-	public Task<bool> IsOpenElsewhereAsync(CancellationToken cancellationToken = default)
-		=> _inner is ISharedAppendStorage shared ? shared.IsOpenElsewhereAsync(cancellationToken) : Task.FromResult(true);
+	/// <summary>The storage's clear. A storage no other page or process shares has no other holder: it is cleared here, as the only one.</summary>
+	public async Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default)
+	{
+		ClearOutcome outcome;
+		if (_inner is ISharedAppendStorage shared)
+		{
+			outcome = await shared.ClearAloneAsync(request, cancellationToken);
+		}
+		else if (await request.IsSafe(cancellationToken))
+		{
+			await ClearAllAsync(cancellationToken);
+			outcome = ClearOutcome.Cleared;
+			await request.Refill(cancellationToken);
+		}
+		else
+		{
+			outcome = ClearOutcome.NotSafe;
+		}
+		return outcome;
+	}
+
+	/// <summary>The storage's own request when another holder wants to clear it; otherwise never raised.</summary>
+	public event Func<YieldRequest, Task>? YieldRequested
+	{
+		add
+		{
+			if (_inner is ISharedAppendStorage shared)
+			{
+				shared.YieldRequested += value;
+			}
+		}
+		remove
+		{
+			if (_inner is ISharedAppendStorage shared)
+			{
+				shared.YieldRequested -= value;
+			}
+		}
+	}
 
 	public Guid ReadWatermark(Guid streamId) => _sequencer.ReadWatermark(streamId);
 
