@@ -10,6 +10,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Synqra.Projection.InMemory"/>
+    <InternalsVisibleTo Include="Synqra.Tests"/>
     <InternalsVisibleTo Include="Synqra.Projection.Sqlite"/>
     <InternalsVisibleTo Include="Synqra.Projection.MongoDb"/>
     <ProjectReference Include="..\Synqra.AppendStorage.Abstractions\Synqra.AppendStorage.Abstractions.csproj" />

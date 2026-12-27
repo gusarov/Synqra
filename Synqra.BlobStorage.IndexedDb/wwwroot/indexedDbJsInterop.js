@@ -60,12 +60,57 @@ async function finished(transaction, read) {
     const [result] = await Promise.all([read, completion(transaction)]);
     return result;
 }
-// Every page that uses a database holds the Web Lock "synqra-open:{database}", shared, and every write waits for it: one page clears
-// the database only while it holds that lock exclusively (acquireAlone), so no other page's write lands inside the clear. The
-// browser drops a page's locks when the page goes away, so a page that dies holding it alone blocks nobody.
+// Who may write to a database, among the pages of one browser.
+//
+// Every page that uses a database holds the Web Lock "synqra-open:{database}", shared, and writes only while it does. One page clears
+// the database only while it holds that lock alone, so no other page's write lands inside the clear. The browser drops a page's locks
+// when the page goes away, so a page that dies blocks nobody.
+//
+// A second lock is the gate, "synqra-gate:{database}". A page passes it, shared, on its way to the first; a clearing page holds it alone
+// from before it asks the others until it is done. So whoever let go waits at the gate, and nobody ever queues for the first lock
+// behind a clearing page. Chromium would not wake them if the clear were given up: it does not look at a lock's queue again when a
+// waiting exclusive request is aborted (seen in 136; Firefox and WebKit do). Hence also: the gate is never queued for exclusively.
+//
+// A page is in one phase at a time (DatabaseHold.phase):
+//
+//   phase     has the lock   writes, opens            what it means
+//   waiting   no, asked      wait                     opening, or back after letting go: it queues at the gate
+//   checking  shared         wait                     compares the database's reset count with the one its copy belongs to
+//   holding   shared         go                       normal
+//   asking    no, asked      wait                     has the gate alone, let its own hold go, and the others are asked
+//   alone     alone          go                       has the gate alone too; clears and refills, at most aloneMilliseconds
+//   away      no             wait                     frozen, or in the back/forward cache: it could not answer
+//   closed    no             refused                  the page stopped using the database; final, the next use makes a new hold
+//
+//   event            waiting   checking  holding            asking            alone             away      closed
+//   lock granted     checking  -         -                  alone             -                 -         -
+//   count compared   -         holding   -                  -                 -                 -         -
+//   asked to let go  stays     answers   waiting, or busy   busy              busy              stays     -
+//                              once held
+//   acquireAlone     once      once      asking, once it    null              null              null      null
+//                    held      held      has the gate
+//   busy, too late   -         -         -                  waiting           -                 -         -
+//   releaseAlone     -         -         -                  -                 waiting           -         -
+//   freeze           away      away      away               away              away, stale if    -         -
+//                                                                             it had cleared
+//   resume           -         -         -                  -                 -                 waiting   -
+//   close            closed    closed    closed             closed            closed            closed    -
+//
+// Three rules keep this true whatever order things finish in:
+// - enter() is the only way to change the phase. It lets the last phase's lock go, granted or not, unless the new phase keeps it.
+// - Each phase has a turn. Whatever finishes later (a grant, a read, an answer) does nothing once its turn has passed.
+// - A write or an open that waits is in one list, woken only by a phase that lets it go on, by closing, or by its time limit.
+//
+// Stale is apart from the phase and final: another page cleared the database since this page's copy, so this page writes nothing
+// more, in any phase, until it is reloaded.
 const openLockPrefix = "synqra-open:";
+const gateLockPrefix = "synqra-gate:";
 // How long a page counts as in use after the person's last input there: it then keeps the database (answers busy).
 const inUseMilliseconds = 10000;
+// How long a page may hold the lock alone. A refill is given up long before; past this the page is stuck, and the others go on.
+const aloneMilliseconds = 20000;
+// How long a write or an open waits for the lock before it fails: longer than a page may hold it alone.
+const waitMilliseconds = 30000;
 // The database's reset count: bumped in the transaction of every clear, kept outside each store's key range so no clear takes it.
 const epochKey = "#synqra-epoch";
 const staleMessage = "Synqra: another page cleared this local log; this page's copy is gone and it writes nothing more. Reload the page.";
@@ -75,132 +120,424 @@ let lifecycleWatched = false;
 function hasLocks() {
     return typeof navigator !== "undefined" && !!navigator.locks;
 }
-// The page's hold of the database's lock, taken the first time the database is used.
-function hold(databaseName, objectStoreName) {
-    let existing = holds.get(databaseName);
-    if (!existing) {
-        existing = { databaseName, objectStoreName, ready: Promise.resolve(), sharing: null, release: null, turn: 0, epoch: null, stale: false, asking: null, alone: null, closed: false, yielding: false, owesAnswer: false, answering: null, away: false, writes: 0, backAgain: null, listener: null, channel: null };
-        holds.set(databaseName, existing);
-        watchLifecycle();
-        takeShared(existing);
-        if (typeof BroadcastChannel !== "undefined") {
-            const channel = new BroadcastChannel(`${openLockPrefix}${databaseName}`);
-            channel.onmessage = event => answerRelease(existing, event.data);
-            existing.channel = channel;
+class DatabaseHold {
+    constructor(databaseName, objectStoreName) {
+        this.databaseName = databaseName;
+        this.objectStoreName = objectStoreName;
+        this.phase = "waiting";
+        this.epoch = null; // the reset count this page's copy belongs to; null while it could not be read
+        this.stale = false;
+        this.listener = null;
+        this.turn = 0;
+        this.request = null; // the lock request of this phase, until it is granted
+        this.release = null; // lets the granted lock go
+        this.openGate = null; // lets the gate go, held alone while asking and alone
+        this.waiters = new Set();
+        this.writes = 0; // writes under way: a page writing is in use
+        this.alone = null;
+        this.endAsking = null;
+        this.answering = null; // the answer to a request to let go, while it is worked out: true, busy
+        this.owesAnswer = false; // the storage let go, and has not heard yet whether the database was cleared
+        this.toldStale = false;
+        this.channel = typeof BroadcastChannel === "undefined" ? null : new BroadcastChannel(this.lockName);
+        if (this.channel) {
+            this.channel.onmessage = event => this.hear(event.data);
+        }
+        this.wait();
+    }
+    get lockName() {
+        return `${openLockPrefix}${this.databaseName}`;
+    }
+    get gateName() {
+        return `${gateLockPrefix}${this.databaseName}`;
+    }
+    get usable() {
+        return this.phase === "holding" || this.phase === "alone";
+    }
+    // ---- transitions
+    enter(phase, keepsLock = false) {
+        if (!keepsLock) {
+            this.request?.abort();
+            this.release?.();
+            this.release = null;
+            this.openGate?.();
+            this.openGate = null;
+        }
+        this.request = null;
+        this.phase = phase;
+        this.turn++;
+        if (phase !== "alone") {
+            this.alone = null;
+            this.endAsking?.(null); // whatever ends the asking, its caller hears so
+        }
+        return this.turn;
+    }
+    // Without Web Locks, or where the browser refuses them, a page goes on as if it held the lock shared, as before there were any.
+    wait() {
+        const turn = this.enter("waiting");
+        if (!hasLocks()) {
+            this.check();
+        }
+        else {
+            const request = this.request = new AbortController();
+            navigator.locks.request(this.gateName, { mode: "shared", signal: request.signal }, async () => {
+                if (turn === this.turn) {
+                    await this.takeShared(turn); // at once: a page that holds the first lock alone holds the gate alone too
+                }
+            }).catch((error) => this.goWithout(turn, error));
         }
     }
-    return existing;
-}
-// Asks for the lock, shared; writes wait until it is granted. Resolves true once held, false when this page let go first: a request
-// still waiting then is dropped, or it would be granted to a page that is frozen, or on top of a later one. Without Web Locks, or
-// where the browser refuses them, every write goes ahead, as before.
-function takeShared(state) {
-    letGo(state);
-    let held = Promise.resolve(true);
-    if (hasLocks()) {
-        const request = new AbortController();
-        state.sharing = request;
-        held = new Promise(resolve => {
-            navigator.locks.request(`${openLockPrefix}${state.databaseName}`, { mode: "shared", signal: request.signal }, () => {
-                resolve(!request.signal.aborted);
-                return request.signal.aborted ? undefined : new Promise(done => { state.release = done; });
-            }).catch((error) => {
-                if (!request.signal.aborted) {
-                    console.error(`Synqra: the browser refused the lock of ${state.databaseName}; this page writes without it.`, error);
+    // Resolves once the lock is granted, not once it is let go.
+    takeShared(turn) {
+        return new Promise(passed => {
+            navigator.locks.request(this.lockName, { mode: "shared" }, () => {
+                passed();
+                let held;
+                if (turn === this.turn) {
+                    held = new Promise(done => { this.release = done; });
+                    this.check();
                 }
-                resolve(!request.signal.aborted);
+                return held;
+            }).catch((error) => {
+                passed();
+                this.goWithout(turn, error);
             });
         });
     }
-    state.ready = held.then(() => undefined);
-    return held;
+    goWithout(turn, error) {
+        if (turn === this.turn) { // else it was aborted, or its page went on
+            console.error(`Synqra: the browser refused the lock of ${this.databaseName}; this page goes on without it.`, error);
+            this.check();
+        }
+    }
+    // A count that cannot be read counts as moved, once there is a copy: a page that cannot tell must not write.
+    async check() {
+        const turn = this.enter("checking", true);
+        let now = null;
+        try {
+            now = await readEpoch(this.databaseName, this.objectStoreName);
+        }
+        catch (error) {
+            if (turn === this.turn) {
+                console.error(`Synqra: the reset count of ${this.databaseName} could not be read.`, error);
+            }
+        }
+        if (turn === this.turn) {
+            this.stale = this.stale || (this.epoch !== null && now !== this.epoch);
+            this.epoch = now ?? this.epoch;
+            this.enter("holding", true);
+            this.tellBack();
+            this.wake();
+        }
+    }
+    wake() {
+        const waiting = [...this.waiters];
+        this.waiters.clear();
+        waiting.forEach(waiter => waiter.go());
+    }
+    freeze() {
+        if (this.phase !== "away" && this.phase !== "closed") {
+            this.stale = this.stale || (this.alone?.clearing ?? false); // its copy is the old log's, and the refill was not finished
+            this.enter("away");
+        }
+    }
+    resume() {
+        if (this.phase === "away") {
+            this.wait();
+        }
+    }
+    close() {
+        if (this.phase !== "closed") {
+            this.enter("closed");
+            this.channel?.close();
+            const waiting = [...this.waiters];
+            this.waiters.clear();
+            waiting.forEach(waiter => waiter.fail(this.closedError()));
+        }
+    }
+    // ---- writes and opens
+    closedError() {
+        return new Error(`Synqra: this page closed ${this.databaseName}; what still waited to be written was not stored.`);
+    }
+    // Resolves in a phase that lets a write go on; rejects once closed, or when the time is over.
+    whenUsable(milliseconds = waitMilliseconds) {
+        return new Promise((resolve, reject) => {
+            if (this.usable) {
+                resolve();
+            }
+            else if (this.phase === "closed") {
+                reject(this.closedError());
+            }
+            else {
+                const timer = setTimeout(() => {
+                    this.waiters.delete(waiter);
+                    reject(new Error(`Synqra: ${this.databaseName} was not to be had within ${milliseconds} ms (${this.phase}); nothing was written.`));
+                }, milliseconds);
+                const waiter = {
+                    go: () => { clearTimeout(timer); resolve(); },
+                    fail: error => { clearTimeout(timer); reject(error); },
+                };
+                this.waiters.add(waiter);
+            }
+        });
+    }
+    async write(write) {
+        const until = Date.now() + waitMilliseconds;
+        while (!this.usable) {
+            await this.whenUsable(Math.max(0, until - Date.now())); // looked at again: the phase may change before this goes on
+        }
+        if (this.stale) {
+            throw new Error(staleMessage);
+        }
+        this.writes++; // in one step with the look at the phase, so no letting go comes between
+        try {
+            return await write();
+        }
+        catch (error) {
+            throw this.stale ? new Error(`${staleMessage} (${error})`, { cause: error }) : error;
+        }
+        finally {
+            this.writes--;
+        }
+    }
+    // Another page cleared the database under this page's copy.
+    markCleared() {
+        this.stale = true;
+        this.tellBack();
+    }
+    // Tells the storage, once, that its copy is gone; or, if it let go for another page's clear, that it has the database still.
+    tellBack() {
+        if (this.stale ? !this.toldStale : this.owesAnswer) {
+            this.toldStale = this.stale;
+            this.listener?.invokeMethodAsync("CompleteYield", this.stale).catch((error) => {
+                console.error(`Synqra: whether ${this.databaseName} was cleared while this page let go was not told to its storage.`, error);
+            });
+        }
+        this.owesAnswer = false;
+    }
+    // ---- another page's clear
+    // Another page asks every holder to let go, or tells it cleared the database without asking. A busy page says so; letting go needs
+    // no answer, the lock tells it. Requests that come together get one answer: the storage is asked once.
+    async hear(message) {
+        if (message?.kind === "cleared") {
+            if (this.phase === "holding" && this.epoch !== null && message.epoch !== undefined && message.epoch > this.epoch) {
+                this.markCleared(); // in any other phase it compares the count before it writes again
+            }
+        }
+        else if (message?.kind === "release-requested" && message.id) {
+            this.answering ?? (this.answering = this.decideBusy().finally(() => { this.answering = null; }));
+            if (await this.answering && this.phase !== "closed") {
+                this.channel?.postMessage({ kind: "busy", id: message.id });
+            }
+        }
+    }
+    // A page in use keeps the database: one the person is looking at that had input lately, one with writes under way, one whose
+    // storage declines. Of two that want to clear it only the one with the gate asks; the other lets go like any page, or is busy.
+    async decideBusy() {
+        if (this.phase === "checking") {
+            await this.whenUsable().catch(() => undefined); // closed, or away for long: looked at below
+        }
+        const visible = typeof document !== "undefined" && !document.hidden;
+        let busy = this.phase === "asking" || this.phase === "alone";
+        if (this.phase === "holding") {
+            busy = this.writes > 0 || (visible && Date.now() - lastInput < inUseMilliseconds) || await this.storageDeclines();
+        }
+        return busy;
+    }
+    async storageDeclines() {
+        const turn = this.turn;
+        let declined = false;
+        try {
+            declined = await this.listener?.invokeMethodAsync("RequestYield") ?? false;
+        }
+        catch (error) {
+            console.error(`Synqra: this page's storage did not answer another page's request to clear ${this.databaseName}; it keeps it.`, error);
+            declined = true;
+        }
+        this.owesAnswer = this.owesAnswer || !declined;
+        if (!declined) {
+            if (turn === this.turn && this.writes === 0) {
+                this.wait(); // at the gate, until the asking page is done or gives up
+            }
+            else if (this.usable || this.phase === "asking") {
+                declined = true; // a write or a clear of its own began while the storage answered: it keeps the database
+                this.tellBack();
+            } // else it let go already, or is closed; coming back tells the storage
+        }
+        return declined;
+    }
+    // ---- this page's own clear
+    // Holds the lock alone: takes the gate, lets this page's own hold go, asks the others, and queues for the lock. The handle of the
+    // hold; null when a page is busy, the time is over, or nobody can be asked.
+    async acquireAlone(milliseconds) {
+        const until = Date.now() + milliseconds;
+        await this.whenUsable(milliseconds).catch(() => undefined); // null below
+        let handle = null;
+        if (this.phase === "holding" && !this.stale && this.channel && hasLocks()) {
+            const turn = this.turn;
+            const openGate = await this.closeGate(turn, until);
+            if (openGate && turn !== this.turn) {
+                openGate(); // let go for another page meanwhile, or closed
+            }
+            else if (openGate) {
+                handle = await this.askAlone(this.channel, openGate, Math.max(0, until - Date.now()));
+            }
+        }
+        return handle;
+    }
+    // The gate alone, or null when it was not to be had in time. Never queued for, or the pages behind could be left there (see above):
+    // tried, and tried again once whoever holds it has let it go, a page passing at once, a clearing one when it is done.
+    async closeGate(turn, until) {
+        let openGate = null;
+        const limit = new AbortController();
+        const timer = setTimeout(() => limit.abort(), Math.max(0, until - Date.now()));
+        try {
+            while (!openGate && turn === this.turn && !limit.signal.aborted) {
+                openGate = await new Promise((resolve, reject) => {
+                    navigator.locks.request(this.gateName, { mode: "exclusive", ifAvailable: true }, lock => {
+                        let held;
+                        if (lock) {
+                            held = new Promise(done => resolve(done));
+                        }
+                        else {
+                            resolve(null);
+                        }
+                        return held;
+                    }).catch(reject);
+                });
+                if (!openGate) {
+                    await navigator.locks.request(this.gateName, { mode: "shared", signal: limit.signal }, () => undefined);
+                    await new Promise(done => setTimeout(done, 5)); // not in step with another page that tries the same
+                }
+            }
+        }
+        catch (error) {
+            if (!limit.signal.aborted) {
+                console.error(`Synqra: the browser refused the gate of ${this.databaseName}; nothing is cleared.`, error);
+            }
+        }
+        finally {
+            clearTimeout(timer);
+        }
+        return openGate;
+    }
+    askAlone(channel, openGate, milliseconds) {
+        return new Promise(resolve => {
+            const id = `${Date.now()}-${Math.random()}`;
+            const turn = this.enter("asking");
+            this.openGate = openGate;
+            const request = this.request = new AbortController();
+            const answers = new BroadcastChannel(this.lockName); // the others' posts, and this page's own on the other instance, which are no answer
+            const giveUp = () => {
+                if (turn === this.turn) {
+                    this.wait();
+                }
+            };
+            const timer = setTimeout(giveUp, milliseconds);
+            this.endAsking = handle => {
+                this.endAsking = null;
+                clearTimeout(timer);
+                answers.close();
+                resolve(handle);
+            };
+            answers.onmessage = event => {
+                if (event.data?.kind === "busy" && event.data.id === id) {
+                    giveUp();
+                }
+            };
+            navigator.locks.request(this.lockName, { mode: "exclusive", signal: request.signal }, () => {
+                let held;
+                if (turn === this.turn) {
+                    held = new Promise(done => { this.release = done; });
+                    this.goAlone(id);
+                }
+                return held;
+            }).catch((error) => {
+                if (turn === this.turn) {
+                    console.error(`Synqra: the browser refused the lock of ${this.databaseName} alone; nothing is cleared.`, error);
+                    this.wait();
+                }
+            });
+            channel.postMessage({ kind: "release-requested", id });
+        });
+    }
+    goAlone(id) {
+        this.alone = { id, clearing: false };
+        const turn = this.enter("alone", true);
+        setTimeout(() => {
+            if (turn === this.turn) {
+                console.error(`Synqra: this page held ${this.databaseName} alone for ${aloneMilliseconds} ms; the other pages have it again.`);
+                this.wait();
+            }
+        }, aloneMilliseconds);
+        this.endAsking?.(id);
+        this.wake();
+    }
+    // False when this page no longer holds the lock alone: nothing was cleared.
+    async clearAlone(storeName, handle) {
+        const cleared = this.phase === "alone" && this.alone?.id === handle;
+        if (cleared) {
+            this.alone.clearing = true;
+            await this.wipe(storeName);
+        }
+        return cleared;
+    }
+    releaseAlone(handle) {
+        if (this.phase === "alone" && this.alone?.id === handle) {
+            this.wait();
+        }
+    }
+    // The wipe of a log that cannot be used: it asks no other page, but they write nothing after it (see ifNotCleared).
+    async wipeUnasked(storeName) {
+        await this.write(() => this.wipe(storeName));
+        this.channel?.postMessage({ kind: "cleared", epoch: this.epoch });
+    }
+    // Deletes the store's records and tags and moves the reset count, in one transaction; this page goes on with the emptied store.
+    async wipe(storeName) {
+        const opened = await connect(this.databaseName, this.objectStoreName);
+        const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
+        const collection = transaction.objectStore(opened.objectStoreName);
+        ifNotCleared(this.databaseName, transaction, collection, now => {
+            collection.delete(storeRange(storeName));
+            collection.delete(storeRange(`${storeName}${tagSuffix}`)); // its tags too, or a resync could not append the same events again
+            collection.put({ compoundKey: epochKey, storeName: epochKey, keyText: "", bin: new Uint8Array(0), json: String(now + 1) });
+            transaction.addEventListener("complete", () => { this.epoch = now + 1; }); // before any later transaction of this page runs
+        });
+        await completion(transaction);
+    }
 }
-function letGo(state) {
-    state.turn++;
-    state.sharing?.abort();
-    state.sharing = null;
-    state.release?.();
-    state.release = null;
-}
-// Resolves once this page holds the lock; let go while this waited, it waits for the next hold too.
-async function whenHeld(state) {
-    let ready;
-    do {
-        ready = state.ready;
-        await ready;
-    } while (ready !== state.ready);
-}
-// A write waits for the lock, and is refused once another page cleared the database under this page's copy.
-async function writable(state) {
-    await whenHeld(state);
-    while (state.away || state.yielding && !state.stale) {
-        await whenHeld(state); // let go in the step between
+// The page's hold of the database, made the first time the database is used, and again after it was closed.
+function holdOf(databaseName, objectStoreName) {
+    let hold = holds.get(databaseName);
+    if (!hold) {
+        watchLifecycle();
+        hold = new DatabaseHold(databaseName, objectStoreName);
+        holds.set(databaseName, hold);
     }
-    if (state.stale) {
-        throw new Error(staleMessage);
-    }
-    state.writes++; // in one step with the check, so no letting go comes between; tracked counts it down
-}
-async function tracked(databaseName, objectStoreName, write) {
-    const state = hold(databaseName, objectStoreName);
-    await writable(state);
-    try {
-        return await write();
-    }
-    catch (error) {
-        throw state.stale ? new Error(`${staleMessage} (${error})`, { cause: error }) : error;
-    }
-    finally {
-        state.writes--;
-    }
+    return hold;
 }
 // Runs a write's requests only while the database is still the one this page's copy belongs to: the reset count is read in the write's
 // own transaction, so a clear by any page, one that asked nobody included, is seen before a record lands after it.
 function ifNotCleared(databaseName, transaction, collection, write) {
     const request = collection.get(epochKey);
     request.onsuccess = function () {
-        const state = holds.get(databaseName);
+        const hold = holds.get(databaseName);
         const now = request.result?.json ? Number(request.result.json) : 0;
-        if (state && state.epoch !== null && now !== state.epoch) {
-            markCleared(state);
+        if (hold && hold.epoch !== null && now !== hold.epoch) {
+            hold.markCleared();
             transaction.abort();
         }
         else {
-            write();
+            if (hold) {
+                hold.epoch = now;
+            }
+            write(now);
         }
     };
 }
-// Another page cleared the database under this page's copy: it writes nothing more, and its storage hears so, once.
-function markCleared(state) {
-    if (!state.stale) {
-        state.stale = true;
-        tellBack(state, true);
-    }
-}
-// Deletes the store's records and tags and moves the reset count, in one transaction; this page goes on with the emptied store.
-async function wipe(state, storeName) {
-    const opened = await initialize(state.databaseName, state.objectStoreName);
-    const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
-    const collection = transaction.objectStore(opened.objectStoreName);
-    ifNotCleared(state.databaseName, transaction, collection, () => {
-        collection.delete(storeRange(storeName));
-        collection.delete(storeRange(`${storeName}${tagSuffix}`)); // its tags too, or a resync could not append the same events again
-        const request = collection.get(epochKey);
-        request.onsuccess = function () {
-            const epoch = (request.result?.json ? Number(request.result.json) : 0) + 1;
-            collection.put({ compoundKey: epochKey, storeName: epochKey, keyText: "", bin: new Uint8Array(0), json: String(epoch) });
-            transaction.addEventListener("complete", () => { state.epoch = epoch; }); // before any later transaction of this page runs
-        };
-    });
-    await completion(transaction);
-}
+// The caller holds the lock. Never behind the phase: the phase may be waiting for this very answer.
 async function readEpoch(databaseName, objectStoreName) {
-    let opening = openDatabases.get(databaseName);
-    if (!opening) { // the caller holds the lock: not behind the gate, which may be waiting for this very answer
-        opening = openCore(databaseName, objectStoreName);
-        openDatabases.set(databaseName, opening);
-    }
-    const opened = await opening;
+    const opened = await connect(databaseName, objectStoreName);
     const transaction = opened.db.transaction(opened.objectStoreName, "readonly");
     const record = await finished(transaction, new Promise((resolve, reject) => {
         const request = transaction.objectStore(opened.objectStoreName).get(epochKey);
@@ -209,236 +546,56 @@ async function readEpoch(databaseName, objectStoreName) {
     }));
     return record?.json ? Number(record.json) : 0;
 }
-// Asks for the lock again after letting go, and compares the reset count: moved, the database was cleared meanwhile, and this page
-// refuses every write from then on. The writes that waited go on only after the comparison. A count that cannot be read counts as
-// moved: a page that cannot tell must not write. Then the page's storage hears whether it was reset, if it let go or must know.
-function comeBack(state) {
-    const held = takeShared(state);
-    const turn = state.turn;
-    const back = held.then(async () => {
-        if (turn === state.turn) { // else it let go again first: the next time back does all this
-            try {
-                const now = await readEpoch(state.databaseName, state.objectStoreName);
-                state.stale = state.stale || (state.epoch !== null && now !== state.epoch);
-                state.epoch = now;
-            }
-            catch (error) {
-                console.error(`Synqra: this page could not tell whether ${state.databaseName} was cleared while it let go; it writes nothing more.`, error);
-                state.stale = true;
-            }
-        }
-        if (turn === state.turn) {
-            state.yielding = false;
-            if (!state.closed && (state.stale || state.owesAnswer)) {
-                state.owesAnswer = false;
-                tellBack(state, state.stale);
-            }
-        }
-    });
-    state.ready = back;
-    state.backAgain?.(back);
-    state.backAgain = null;
-}
-function tellBack(state, reset) {
-    state.listener?.invokeMethodAsync("CompleteYield", reset).catch(function (error) {
-        console.error(`Synqra: whether ${state.databaseName} was cleared while this page let go was not told to its storage.`, error);
-    });
-}
-// Another page asks every holder to let go so it can clear the database, or tells it cleared it without asking. A busy page says so;
-// letting go needs no answer, the lock tells it. Two pages asking at once get one answer: the page is asked once.
-async function answerRelease(state, message) {
-    if (message?.kind === "cleared") {
-        if (!state.yielding && !state.away && state.epoch !== null && message.epoch !== undefined && message.epoch > state.epoch) {
-            markCleared(state); // letting go or away, it compares the count on coming back
-        }
-    }
-    else if (message?.kind === "release-requested" && message.id) {
-        state.answering ?? (state.answering = decideBusy(state).finally(() => { state.answering = null; }));
-        if (await state.answering) {
-            state.channel?.postMessage({ kind: "busy", id: message.id });
-        }
-    }
-}
-// A page in use keeps the database: one the person is looking at that had input lately, one with writes under way, one whose storage
-// declines, one clearing it itself (two that ask at once both get busy, and neither clears). Any other lets go, then asks for the
-// lock again: the request queues behind the clearing page's, so this page has it again once that page is done.
-async function decideBusy(state) {
-    let busy = false;
-    if (state.alone || state.asking) {
-        busy = true;
-    }
-    else if (!state.yielding && !state.away) {
-        const visible = typeof document !== "undefined" && !document.hidden;
-        busy = state.writes > 0 || (visible && Date.now() - lastInput < inUseMilliseconds);
-        if (!busy) {
-            try {
-                state.epoch ?? (state.epoch = await readEpoch(state.databaseName, state.objectStoreName)); // what its copy is compared with on coming back: read before the storage lets go
-                busy = state.listener ? await state.listener.invokeMethodAsync("RequestYield") : false;
-                state.owesAnswer = !busy;
-            }
-            catch (error) {
-                console.error(`Synqra: this page's storage did not answer another page's request to clear ${state.databaseName}; it keeps it.`, error);
-                busy = true;
-            }
-        }
-        if (!busy && !state.away) { // frozen meanwhile, it let go already and compares on coming back
-            if (state.writes > 0 || state.alone || state.asking) { // a write may have started while the storage answered
-                busy = true;
-                state.owesAnswer = false;
-                tellBack(state, false); // its storage let go, and has the database still
-            }
-            else {
-                state.yielding = true; // from here to comeBack nothing else runs: a write after it waits for the hold asked for again
-                comeBack(state);
-            }
-        }
-    }
-    return busy;
-}
-// From now on the storage (IndexedDbSharedListener) answers other pages' requests to clear the database, and hears the outcome.
-export function listenForYieldRequests(databaseName, objectStoreName, listener) {
-    hold(databaseName, objectStoreName).listener = listener;
-}
-// After a request for the lock alone was given up. A page that went away meanwhile asks, or asked, on coming back instead.
-function retakeShared(state, turn) {
-    state.asking = null;
-    if (turn === state.turn) {
-        takeShared(state);
-    }
-    return state.ready;
-}
-// Holds the lock alone: lets go of this page's shared hold, queues for the lock exclusively, and only then asks the others to let
-// go, so their next requests queue behind it. Gives up once one answers busy, or after waitMilliseconds. Returns the handle of the
-// hold, or null when given up (this page holds it shared again). Without Web Locks or BroadcastChannel nobody can be asked: null.
-export async function acquireAlone(databaseName, objectStoreName, waitMilliseconds) {
-    const state = hold(databaseName, objectStoreName);
-    await whenHeld(state);
-    let handle = null;
-    if (hasLocks() && state.channel && !state.stale && !state.alone && !state.asking && !state.yielding && !state.away) {
-        const id = `${Date.now()}-${Math.random()}`;
-        const controller = new AbortController();
-        state.asking = controller;
-        letGo(state);
-        const turn = state.turn;
-        const granted = new Promise((resolve, reject) => {
-            navigator.locks.request(`${openLockPrefix}${databaseName}`, { mode: "exclusive", signal: controller.signal }, () => {
-                state.asking = null;
-                state.alone = { id, cleared: false };
-                resolve(true);
-                return new Promise(done => { state.release = done; });
-            }).catch((error) => {
-                if (error instanceof DOMException && error.name === "AbortError") {
-                    resolve(false);
-                }
-                else {
-                    reject(error);
-                }
-            });
-        });
-        state.ready = granted.then(ok => {
-            if (!ok) {
-                return retakeShared(state, turn); // given up: this page's own writes wait until it holds it shared again
-            }
-        }, () => retakeShared(state, turn));
-        const listen = new BroadcastChannel(`${openLockPrefix}${databaseName}`); // a page hears its own channel's posts on another instance only
-        listen.onmessage = event => {
-            if (event.data?.kind === "busy" && event.data.id === id) {
-                controller.abort();
-            }
-        };
-        const timer = setTimeout(() => controller.abort(), waitMilliseconds);
-        state.channel.postMessage({ kind: "release-requested", id });
-        try {
-            if (await granted) {
-                handle = id;
-            }
-        }
-        finally {
-            clearTimeout(timer);
-            listen.close();
-        }
-    }
-    return handle;
-}
-// The clear, while this page holds the lock alone: the store's records and tags go, and the reset count moves in the same
-// transaction. False when this page no longer holds it alone (it gave it up on freeze): nothing was cleared.
-export async function clearAlone(databaseName, objectStoreName, storeName, handle) {
-    const state = hold(databaseName, objectStoreName);
-    let cleared = false;
-    if (state.alone?.id === handle) {
-        await wipe(state, storeName);
-        if (state.alone) {
-            state.alone.cleared = true;
-        }
-        cleared = true;
-    }
-    return cleared;
-}
-// Ends this page's hold alone; it holds the lock shared again, after the pages that queued meanwhile.
-export function releaseAlone(databaseName, handle) {
-    const state = holds.get(databaseName);
-    if (state?.alone?.id === handle) {
-        state.alone = null;
-        letGo(state);
-        takeShared(state);
-    }
-}
-// A frozen page cannot answer, so it lets go on freeze (and on pagehide) and asks again on resume (and pageshow), learning there
-// whether it was cleared meanwhile. A page frozen during its own clear gives it up; once it had cleared, its copy is the old log's.
+// A frozen page cannot answer, and one in the back/forward cache is frozen: it lets go first, and asks for the lock again when it is back.
 function watchLifecycle() {
     if (!lifecycleWatched && typeof document !== "undefined") {
         lifecycleWatched = true;
-        const away = () => {
-            for (const state of holds.values()) {
-                if (!state.away) {
-                    state.away = true;
-                    if (state.alone) {
-                        state.stale = state.stale || state.alone.cleared;
-                        state.alone = null;
-                    }
-                    state.asking?.abort(); // granted to a frozen page, it would hold every other one up
-                    letGo(state);
-                    state.ready = new Promise(resolve => { state.backAgain = resolve; }); // writes wait until back
-                }
-            }
-        };
-        const back = () => {
-            for (const state of holds.values()) {
-                if (state.away) {
-                    state.away = false;
-                    comeBack(state);
-                }
-            }
-        };
-        document.addEventListener("freeze", away);
-        document.addEventListener("resume", back);
+        const freeze = () => holds.forEach(hold => hold.freeze());
+        const resume = () => holds.forEach(hold => hold.resume());
+        document.addEventListener("freeze", freeze);
+        document.addEventListener("resume", resume);
         window.addEventListener("pagehide", event => { if (event.persisted) {
-            away();
+            freeze();
         } });
         window.addEventListener("pageshow", event => { if (event.persisted) {
-            back();
+            resume();
         } });
         for (const kind of ["keydown", "pointerdown", "input", "wheel", "touchstart"]) {
             document.addEventListener(kind, () => { lastInput = Date.now(); }, { capture: true, passive: true });
         }
     }
 }
-export function initialize(databaseName, objectStoreName) {
-    let existing = openDatabases.get(databaseName);
-    if (!existing) {
-        const state = hold(databaseName, objectStoreName);
-        existing = openCore(databaseName, objectStoreName, undefined, whenHeld(state)); // not while another page clears it
-        openDatabases.set(databaseName, existing);
-        if (state.epoch === null) {
-            existing.then(() => readEpoch(databaseName, objectStoreName)).then(epoch => { state.epoch ?? (state.epoch = epoch); }, (error) => {
-                console.error(`Synqra: the reset count of ${databaseName} was not read; it is read again before this page lets go.`, error);
-            });
-        }
-    }
-    return existing;
+// From now on the storage (IndexedDbSharedListener) answers other pages' requests to clear the database, and hears the outcome.
+export function listenForYieldRequests(databaseName, objectStoreName, listener) {
+    holdOf(databaseName, objectStoreName).listener = listener;
 }
-function openCore(databaseName, objectStoreName, version, gate) {
-    const opening = new Promise((resolve, reject) => (gate ?? Promise.resolve()).then(() => {
+export function acquireAlone(databaseName, objectStoreName, milliseconds) {
+    return holdOf(databaseName, objectStoreName).acquireAlone(milliseconds);
+}
+export async function clearAlone(databaseName, objectStoreName, storeName, handle) {
+    return await holds.get(databaseName)?.clearAlone(storeName, handle) ?? false;
+}
+export function releaseAlone(databaseName, handle) {
+    holds.get(databaseName)?.releaseAlone(handle);
+}
+// A connection once made serves reads in any phase; the first one waits until no other page clears the database.
+export async function initialize(databaseName, objectStoreName) {
+    const hold = holdOf(databaseName, objectStoreName);
+    if (!openDatabases.has(databaseName)) {
+        await hold.whenUsable();
+    }
+    return await connect(databaseName, objectStoreName);
+}
+function connect(databaseName, objectStoreName) {
+    let opening = openDatabases.get(databaseName);
+    if (!opening) {
+        opening = openCore(databaseName, objectStoreName);
+        openDatabases.set(databaseName, opening);
+    }
+    return opening;
+}
+function openCore(databaseName, objectStoreName, version) {
+    const opening = new Promise((resolve, reject) => {
         try {
             const request = version === undefined ? indexedDB.open(databaseName) : indexedDB.open(databaseName, version);
             request.onsuccess = function () {
@@ -474,7 +631,7 @@ function openCore(databaseName, objectStoreName, version, gate) {
             }
             reject(error);
         }
-    }));
+    });
     return opening;
 }
 // The database's version: 1 when new, N + 1 once upgrade N of its records is done.
@@ -520,14 +677,8 @@ export async function deleteDatabase(databaseName) {
 // the next initialize() reopens it fresh. Used on re-login to release the previous stream before
 // switching to the next one.
 export async function closeDatabase(databaseName) {
-    const state = holds.get(databaseName);
-    if (state) { // or this page would go on answering for a database it no longer uses
-        holds.delete(databaseName);
-        state.closed = true;
-        state.asking?.abort();
-        letGo(state);
-        state.channel?.close();
-    }
+    holds.get(databaseName)?.close(); // or this page would go on answering for a database it no longer uses
+    holds.delete(databaseName);
     const existing = openDatabases.get(databaseName);
     if (!existing) {
         return;
@@ -799,28 +950,23 @@ async function deleteByKeyUnguarded(databaseName, objectStoreName, storeName, ke
     ifNotCleared(databaseName, transaction, collection, () => collection.delete(getCompoundKey(storeName, keyText)));
     await completion(transaction);
 }
-// Every write waits for this page's hold of the lock and is refused once another page cleared the database (see writable).
+// Every write waits for this page's hold of the lock and is refused once another page cleared the database (see DatabaseHold).
 export function addBlob(databaseName, objectStoreName, storeName, keyText, blob, json) {
-    return tracked(databaseName, objectStoreName, () => addBlobUnguarded(databaseName, objectStoreName, storeName, keyText, blob, json));
+    return holdOf(databaseName, objectStoreName).write(() => addBlobUnguarded(databaseName, objectStoreName, storeName, keyText, blob, json));
 }
 export function appendAtTail(databaseName, objectStoreName, storeName, keyText, blob, json, uniqueTag, expectedTail, partitionText) {
-    return tracked(databaseName, objectStoreName, () => appendAtTailUnguarded(databaseName, objectStoreName, storeName, keyText, blob, json, uniqueTag, expectedTail, partitionText));
+    return holdOf(databaseName, objectStoreName).write(() => appendAtTailUnguarded(databaseName, objectStoreName, storeName, keyText, blob, json, uniqueTag, expectedTail, partitionText));
 }
 export function appendBatchAtTail(databaseName, objectStoreName, storeName, keyTexts, blobs, jsons, uniqueTags, expectedTail, partitionText) {
-    return tracked(databaseName, objectStoreName, () => appendBatchAtTailUnguarded(databaseName, objectStoreName, storeName, keyTexts, blobs, jsons, uniqueTags, expectedTail, partitionText));
+    return holdOf(databaseName, objectStoreName).write(() => appendBatchAtTailUnguarded(databaseName, objectStoreName, storeName, keyTexts, blobs, jsons, uniqueTags, expectedTail, partitionText));
 }
 export function deleteByKey(databaseName, objectStoreName, storeName, keyText) {
-    return tracked(databaseName, objectStoreName, () => deleteByKeyUnguarded(databaseName, objectStoreName, storeName, keyText));
-}
-export function clearStore(databaseName, objectStoreName, storeName) {
-    return tracked(databaseName, objectStoreName, () => clearStoreUnguarded(databaseName, objectStoreName, storeName));
+    return holdOf(databaseName, objectStoreName).write(() => deleteByKeyUnguarded(databaseName, objectStoreName, storeName, keyText));
 }
 // Used by resync recovery — wipes every record for this storeName only, not the whole
 // database (one per-stream database can hold records for more than one storeName, see
 // getCompoundKey), by deleting this storeName's key range and its tags. It asks no other page, but they write nothing after it.
-async function clearStoreUnguarded(databaseName, objectStoreName, storeName) {
-    const state = hold(databaseName, objectStoreName);
-    await wipe(state, storeName);
-    state.channel?.postMessage({ kind: "cleared", epoch: state.epoch });
+export function clearStore(databaseName, objectStoreName, storeName) {
+    return holdOf(databaseName, objectStoreName).wipeUnasked(storeName);
 }
 //# sourceMappingURL=indexedDbJsInterop.js.map

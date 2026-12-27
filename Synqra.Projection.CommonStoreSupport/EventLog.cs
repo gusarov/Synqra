@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Synqra.AppendStorage;
 
 namespace Synqra;
@@ -48,31 +49,63 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 	// Under _gate. The appends under way, and who waits for the last of them.
 	int _appending;
 	TaskCompletionSource? _drained;
+	// Under _gate. The appends waiting for the clear, and until when they do (Environment.TickCount64).
+	int _waiting;
+	long _heldUntil;
+	// Under _gate. A Force Resync emptied the log: this holder writes nothing more.
+	bool _over;
 	readonly object _gate = new object();
 
 	/// <summary>
 	/// The storage's clear. A storage no other page or process shares has no other holder: it is cleared here, as the only one. This
 	/// holder's own appends to a shared one wait from here until the refill is over: none lands unseen between the safety check and the
-	/// clear, or ahead of the snapshot. Those under way are stored before the check. One clear at a time: a second is busy.
+	/// clear, or ahead of the snapshot. Those under way are stored before the check. One that still waits 2 s after
+	/// the clear should have been over (<see cref="HoldLimit"/>) fails: not stored, and its caller hears so. One clear at a time: a second is busy.
 	/// </summary>
 	public Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default)
 		=> _inner is ISharedAppendStorage shared ? ClearSharedAsync(shared, request, cancellationToken) : ClearUnsharedAsync(request, cancellationToken);
+
+	/// <summary>How long a clear may take once the other holders let go: the check, the clear and the refill together.</summary>
+	internal TimeSpan HoldLimit { get; set; } = TimeSpan.FromSeconds(15);
 
 	async Task<ClearOutcome> ClearSharedAsync(ISharedAppendStorage shared, ClearRequest request, CancellationToken cancellationToken)
 	{
 		var outcome = ClearOutcome.Busy;
 		var clearing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+		var most = request.Wait + HoldLimit;
 		bool first;
 		lock (_gate)
 		{
-			first = _clearing is null;
-			_clearing ??= clearing;
+			first = _clearing is null && !_over;
+			if (first)
+			{
+				_clearing = clearing;
+				_heldUntil = Environment.TickCount64 + (long)most.TotalMilliseconds + 2_000; // past the clear's own limit: one given up lets them in
+			}
 		}
 		if (first)
 		{
+			using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+			limit.CancelAfter(most);
+			var emptied = false;
+			var bounded = request with
+			{
+				IsSafe = ct => IsSafeOnceDrainedAsync(request, ct),
+				Refill = ct =>
+				{
+					emptied = true;
+					return RefillAsync(request, ct);
+				},
+			};
 			try
 			{
-				outcome = await shared.ClearAloneAsync(request with { IsSafe = ct => IsSafeOnceDrainedAsync(request, ct) }, cancellationToken);
+				outcome = await shared.ClearAloneAsync(bounded, limit.Token);
+			}
+			catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+			{
+				// Tolerable: given up as for a busy page, or emptied with its refill given up, and the log goes on from there.
+				EmergencyLog.Default.LogWarning(ex, $"EventLog: a clear took over {most.TotalSeconds:F1} s and was given up, {(emptied ? "the log emptied" : "nothing cleared")}.");
+				outcome = emptied ? ClearOutcome.Cleared : ClearOutcome.Busy;
 			}
 			finally
 			{
@@ -98,7 +131,28 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 			}
 		}
 		await drained.WaitAsync(cancellationToken);
-		return await request.IsSafe(cancellationToken);
+		var safe = await request.IsSafe(cancellationToken);
+		if (request.EndsHolder)
+		{
+			lock (_gate)
+			{
+				safe = safe && _waiting == 0; // it is not in the log for the check to see
+			}
+		}
+		return safe;
+	}
+
+	/// <summary>The log is empty now. A holder that ends with it writes nothing more: an edit would come first in the new log, before the state it edits.</summary>
+	Task<bool> RefillAsync(ClearRequest request, CancellationToken cancellationToken)
+	{
+		if (request.EndsHolder)
+		{
+			lock (_gate)
+			{
+				_over = true;
+			}
+		}
+		return request.Refill(cancellationToken);
 	}
 
 	/// <summary>Runs an append once no clear is under way; the snapshot that refills a cleared log does not wait.</summary>
@@ -107,9 +161,14 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		var entered = false;
 		while (!entered)
 		{
-			var clearing = Task.CompletedTask;
+			Task? clearing = null;
+			var left = TimeSpan.Zero;
 			lock (_gate)
 			{
+				if (_over)
+				{
+					throw new InvalidOperationException("The event was not stored: this page cleared its local log, and writes nothing more before it reloads.");
+				}
 				entered = _clearing is null || refills;
 				if (entered)
 				{
@@ -117,10 +176,15 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 				}
 				else
 				{
+					_waiting++;
 					clearing = _clearing!.Task;
+					left = TimeSpan.FromMilliseconds(Math.Max(0, _heldUntil - Environment.TickCount64));
 				}
 			}
-			await clearing.WaitAsync(cancellationToken);
+			if (clearing is not null)
+			{
+				await WaitForClearAsync(clearing, left, cancellationToken);
+			}
 		}
 		try
 		{
@@ -134,6 +198,25 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 				{
 					_drained?.TrySetResult();
 				}
+			}
+		}
+	}
+
+	async Task WaitForClearAsync(Task clearing, TimeSpan left, CancellationToken cancellationToken)
+	{
+		try
+		{
+			await clearing.WaitAsync(left, cancellationToken);
+		}
+		catch (TimeoutException ex)
+		{
+			throw new TimeoutException("The event was not stored: a clear of the local log has held it back too long.", ex);
+		}
+		finally
+		{
+			lock (_gate)
+			{
+				_waiting--;
 			}
 		}
 	}

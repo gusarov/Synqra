@@ -219,7 +219,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// This page let go of the local log for another page's clear, and its run has ended: it stores and sends nothing more. True: the
 	/// log was cleared, and this page's copy refuses writes. False: it was kept. Either way the page reloads when convenient.
 	/// </summary>
-	/// <remarks>Told once. A listener added after it happened is told at once.</remarks>
+	/// <remarks>
+	/// Told once. A listener added after it happened is told at once. A page that reloads over false must not call
+	/// <see cref="StartFreshIfLongAsync"/> on that load: two idle pages beside a busy one would ask each other to let go for ever.
+	/// </remarks>
 	public event Action<bool>? LocalLogReleased
 	{
 		add
@@ -1679,7 +1682,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	/// <summary>
 	/// Force Resync: the local log is wiped once every other page over it let go within <paramref name="wait"/> (each then reloads), and
-	/// no edit made here since the first try awaits the master's answer. Cleared, this run has ended; the page reloads and takes the
+	/// the log holds no edit the master has not answered, nor one waits to be stored. Cleared, this run has ended and an edit made before
+	/// the reload is refused; the page reloads and takes the
 	/// master's snapshot. Busy or not safe, the run goes on as before. A run that ended already answers how it ended.
 	/// </summary>
 	public async Task<ClearOutcome> TryClearLocalStorageAsync(TimeSpan wait, CancellationToken cancellationToken = default)
@@ -1699,7 +1703,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				try
 				{
 					outcome = _storage is ISharedAppendStorage shared
-						? await shared.ClearAloneAsync(new ClearRequest(wait, IsSafeToWipeAsync, EndAfterWipeAsync), cancellationToken)
+						? await shared.ClearAloneAsync(new ClearRequest(wait, IsSafeToWipeAsync, EndAfterWipeAsync) { EndsHolder = true, }, cancellationToken)
 						: await WipeAloneAsync(cancellationToken);
 				}
 				catch (Exception ex) when (_wiped)

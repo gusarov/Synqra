@@ -87,6 +87,35 @@ internal partial class StreamSnapshotSyncronizationTests
 		await ExpectSameSceneAsync(resynced, master, "the tab whose resync was refused goes on");
 	}
 
+	/// <summary>An edit made while another tab answers the resync: the resync waits for a later try, and the next load shows what the master holds.</summary>
+	[Test]
+	public async Task An_edit_made_during_a_force_resync_is_kept_and_shown_after_the_reload()
+	{
+		var streamId = Guid.NewGuid();
+		var master = await StartMasterAsync(streamId, mongo: false);
+		var ids = await BuildSceneAsync(master, SceneNodes);
+		var log = new SharedBrowserLogTests.SharedTailStore { ClearTakesMetadata = true, };
+		var tab = await StartTabAsync(master, streamId, log, startsFresh: false);
+		await ExpectSameSceneAsync(tab, master, "the tab holds the master's scene");
+		var slow = log.OpenTab();
+		Task? rename = null;
+		slow.YieldRequested += async _ =>
+		{
+			rename ??= RenameAsync(tab.StoreContext, ids[3], "during the resync");
+			await Task.Delay(150);
+		};
+
+		await WaitUntilAsync(async () => await Replication(tab).TryClearLocalStorageAsync(TimeSpan.FromSeconds(1.5)) == ClearOutcome.Cleared, "a try after the edit reached the master wipes the log");
+		await rename!;
+		await EndTabAsync(tab);
+		slow.Close();
+		var next = await StartTabAsync(master, streamId, log, startsFresh: false);
+
+		await WaitForNamesAsync(master, "during the resync");
+		await WaitForSnapshotsAsync(next, 1);
+		await ExpectSameSceneAsync(next, master, "the reloaded tab");
+	}
+
 	/// <summary>A tab over the shared log, its replication state a metadata record of it, as a browser keeps both.</summary>
 	async Task<SynqraTestNode> StartTabAsync(SynqraTestNode master, Guid streamId, SharedBrowserLogTests.SharedTailStore log, bool startsFresh)
 	{

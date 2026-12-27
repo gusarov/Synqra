@@ -108,6 +108,10 @@ public class EventReplicationConfig
 	/// The most events a client's local log may hold before a load starts fresh from the master's snapshot instead of replaying it
 	/// (<see cref="EventReplicationService.StartFreshIfLongAsync"/>). Nothing in the log ever shortens it, and every load replays it
 	/// whole. Zero or less: never.
+	/// <para>
+	/// Leave it at zero while pages of a build without <see cref="EventReplicationService.StartFreshIfLongAsync"/> may still be open: they
+	/// neither let go nor notice that the log was cleared, and what they write next is the cleared log's first record.
+	/// </para>
 	/// </summary>
 	public virtual int StartFreshAfter { get; set; }
 
