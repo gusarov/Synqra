@@ -89,6 +89,67 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		Assert.That(await ReadKeysAsync(second), Is.EqualTo(new[] { "new" }));
 	}
 
+	/// <summary>A browser without Web Locks (an insecure origin): a page that was frozen writes on once it is back, as it did before there were locks.</summary>
+	[Test]
+	public async Task Should_write_after_a_freeze_in_a_browser_without_locks()
+	{
+		var page = await (await NewContext()).NewPageAsync();
+		await page.AddInitScriptAsync("Object.defineProperty(Navigator.prototype, 'locks', { get: () => undefined });");
+		await page.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+		await LoadScriptAsync(page);
+		await page.EvaluateAsync("() => tab.add('before')");
+
+		await page.EvaluateAsync("() => { document.dispatchEvent(new Event('freeze')); window.late = tab.add('while away'); document.dispatchEvent(new Event('resume')); }");
+		var written = await page.EvaluateAsync<string>("() => Promise.race([Promise.all([window.late, tab.add('after')]).then(() => 'stored'), new Promise(done => setTimeout(() => done('hangs'), 5000))])");
+
+		Assert.That(written, Is.EqualTo("stored"));
+		Assert.That(await ReadKeysAsync(page), Is.EqualTo(new[] { "after", "before", "while away" }));
+	}
+
+	/// <summary>A tab frozen while it still waits for the lock is not granted it: it would hold every clear up, and hold the lock twice once back.</summary>
+	[Test]
+	public async Task Should_drop_the_waiting_request_of_a_tab_that_freezes()
+	{
+		var (first, second) = await OpenTwoTabsAsync();
+		var handle = await first.EvaluateAsync<string>("() => tab.script.acquireAlone(tab.db, 'blobs', 3000)"); // the second tab let go and waits to be back
+		await second.EvaluateAsync("() => document.dispatchEvent(new Event('freeze'))");
+		await first.EvaluateAsync("handle => tab.script.releaseAlone(tab.db, handle)", handle);
+
+		Assert.That(await ClearAsync(first), Is.True, "the frozen tab holds nothing");
+		await second.EvaluateAsync("() => document.dispatchEvent(new Event('resume'))");
+
+		await second.WaitForFunctionAsync("() => tab.told.length > 0 && tab.told[0]");
+		Assert.That(await ClearAsync(first), Is.True, "back, it lets go when asked");
+		Assert.That(await CountLocksAsync(first), Is.EqualTo(2), "one for each tab");
+	}
+
+	/// <summary>Two tabs ask at the same moment: asked twice, it would let go twice and hold a lock nobody lets go of.</summary>
+	[Test]
+	public async Task Should_ask_a_tab_once_when_two_requests_come_at_the_same_time()
+	{
+		var (first, second) = await OpenTwoTabsAsync();
+		await second.EvaluateAsync("() => { tab.answerDelay = 200; }");
+
+		await first.EvaluateAsync("() => { const channel = new BroadcastChannel('synqra-open:' + tab.db); channel.postMessage({ kind: 'release-requested', id: 'one' }); channel.postMessage({ kind: 'release-requested', id: 'two' }); }");
+		await second.WaitForFunctionAsync("() => tab.told.length > 0");
+		await Task.Delay(300);
+
+		Assert.That(await second.EvaluateAsync<int>("() => tab.asked"), Is.EqualTo(1));
+		Assert.That(await second.EvaluateAsync<bool[]>("() => tab.told"), Is.EqualTo(new[] { false }));
+		Assert.That(await CountLocksAsync(first), Is.EqualTo(2), "one for each tab");
+		Assert.That(await ClearAsync(first), Is.True);
+	}
+
+	async Task<bool> ClearAsync(IPage page)
+		=> await page.EvaluateAsync<bool>("async () => { const handle = await tab.script.acquireAlone(tab.db, 'blobs', 1500); const cleared = handle !== null && await tab.script.clearAlone(tab.db, 'blobs', 'log', handle); if (handle !== null) { tab.script.releaseAlone(tab.db, handle); } return cleared; }");
+
+	/// <summary>The locks held once nobody waits for one any more.</summary>
+	async Task<int> CountLocksAsync(IPage page)
+	{
+		await page.WaitForFunctionAsync("async () => (await navigator.locks.query()).pending.length === 0");
+		return await page.EvaluateAsync<int>("async () => (await navigator.locks.query()).held.length");
+	}
+
 	/// <summary>The wipe of a log that cannot be listed asks nobody. The other tab's next write is refused all the same, in its own transaction.</summary>
 	[TestCase(true)]
 	[TestCase(false, Description = "the wiping tab's message never arrives")]
@@ -171,12 +232,15 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 			"""
 			async () => {
 				const script = await import('/_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js');
-				const tab = window.tab = { script, db: 'handover', declines: false, told: [] };
+				const tab = window.tab = { script, db: 'handover', declines: false, answerDelay: 0, asked: 0, told: [] };
 				tab.add = key => script.addBlob(tab.db, 'blobs', 'log', key, new Uint8Array([1]), null);
 				script.listenForYieldRequests(tab.db, 'blobs', {
 					invokeMethodAsync: async (method, argument) => {
 						if (method === 'CompleteYield') {
 							tab.told.push(argument);
+						} else {
+							tab.asked++;
+							await new Promise(done => setTimeout(done, tab.answerDelay));
 						}
 						return tab.declines;
 					},

@@ -10,4 +10,10 @@
     <ProjectReference Include="..\Synqra.Abstractions\Synqra.Abstractions.csproj" /><!-- ClearRequest, ClearOutcome, YieldRequest: one set for the blob and the append layer -->
   </ItemGroup>
 
+  <ItemGroup><!-- IEventStreamIndex -->
+    <InternalsVisibleTo Include="Synqra" />
+    <InternalsVisibleTo Include="Synqra.AppendStorage.BlobStorage" />
+    <InternalsVisibleTo Include="Synqra.Projection.CommonStoreSupport" />
+  </ItemGroup>
+
 </Project>

@@ -219,7 +219,34 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// This page let go of the local log for another page's clear, and its run has ended: it stores and sends nothing more. True: the
 	/// log was cleared, and this page's copy refuses writes. False: it was kept. Either way the page reloads when convenient.
 	/// </summary>
-	public event Action<bool>? LocalLogReleased;
+	/// <remarks>Told once. A listener added after it happened is told at once.</remarks>
+	public event Action<bool>? LocalLogReleased
+	{
+		add
+		{
+			bool? released;
+			lock (_releaseGate)
+			{
+				_localLogReleased += value;
+				released = _released;
+			}
+			if (released is bool reset)
+			{
+				value?.Invoke(reset);
+			}
+		}
+		remove
+		{
+			lock (_releaseGate)
+			{
+				_localLogReleased -= value;
+			}
+		}
+	}
+
+	readonly object _releaseGate = new object();
+	Action<bool>? _localLogReleased;
+	bool? _released;
 
 	// A start-fresh that cleared holds the log alone until this run stores the snapshot (true), or cannot (false).
 	readonly TaskCompletionSource<bool> _refilled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -227,8 +254,14 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>How long other pages have to let go of the local log before a clear gives up.</summary>
 	internal TimeSpan ReleaseWait { get; set; } = TimeSpan.FromSeconds(1.5);
 
+	/// <summary>How long the master may take to accept a connection before a start-fresh keeps the log.</summary>
+	internal TimeSpan ReachWait { get; set; } = TimeSpan.FromSeconds(3);
+
 	/// <summary>How long a start-fresh holds the log alone waiting for the snapshot.</summary>
 	internal TimeSpan RefillWait { get; set; } = TimeSpan.FromSeconds(10);
+
+	/// <summary>Whether the master takes a connection now; asked before a fresh start clears anything.</summary>
+	internal Func<CancellationToken, Task<bool>> CanReachMasterAsync { get => field ?? TryReachMasterAsync; set; }
 
 	/// <summary>
 	/// Another writer of the local log (a second tab of the browser) appended to it: the owner folds it in, as it does what the
@@ -382,6 +415,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// <summary>Appends a run the master sent, one stream's stretch at a time: a log's batch is one stream's.</summary>
 	async Task AppendArrivedAsync(Event[] events)
 	{
+		_refilled.TrySetResult(false); // the master replays: a fresh start waits for no snapshot, nor these events for it
 		var start = 0;
 		for (var i = 1; i <= events.Length; i++)
 		{
@@ -1067,12 +1101,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			logEmpty = _skipSet.Count == 0;
 		}
 		var cold = logEmpty && _eventReplicationState.ServerWatermark == default;
-		return cold
-			&& _config.RequestSnapshot
-			&& _foldsSnapshots
-			&& !_snapshotRefused
-			&& StreamKey != default
-			&& _config.HelloKind is ReplicationHelloKind.UserDefaultMainStream or ReplicationHelloKind.SubscribeTo
+		return cold && TakesSnapshots && !_snapshotRefused
 			? ReplicationHelloKind.SubscribeToSnapshot
 			: _config.HelloKind;
 	}
@@ -1245,6 +1274,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			_awaitingAt.Remove(eventId, out sequence);
 			_answered.Add(eventId);
+			_nextAnswer.TrySetResult();
+			_nextAnswer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 		}
 		_eventReplicationState.LastEventIdFromMe = eventId;
 		_eventReplicationState.LastSequenceFromMe = sequence; // empty for an answer this run did not send: the next connection walks the log
@@ -1654,6 +1685,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	public async Task<ClearOutcome> TryClearLocalStorageAsync(TimeSpan wait, CancellationToken cancellationToken = default)
 	{
 		ClearOutcome outcome;
+		_resyncAsked = true;
+		await WaitForAnswersAsync(wait, cancellationToken);
 		await _saves.WaitAsync(cancellationToken);
 		try
 		{
@@ -1663,10 +1696,19 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			}
 			else
 			{
-				_resyncAsked = true;
-				outcome = _storage is ISharedAppendStorage shared
-					? await shared.ClearAloneAsync(new ClearRequest(wait, IsSafeToWipeAsync, EndAfterWipeAsync), cancellationToken)
-					: await WipeAloneAsync(cancellationToken);
+				try
+				{
+					outcome = _storage is ISharedAppendStorage shared
+						? await shared.ClearAloneAsync(new ClearRequest(wait, IsSafeToWipeAsync, EndAfterWipeAsync), cancellationToken)
+						: await WipeAloneAsync(cancellationToken);
+				}
+				catch (Exception ex) when (_wiped)
+				{
+					// Tolerable: the log is empty and the run ended, so the page must reload, whatever failed after. The state saved before the
+					// wipe holds no cursor, and the next run clears any it finds over an empty log.
+					EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} was wiped, and a step after it failed.");
+					outcome = ClearOutcome.Cleared;
+				}
 			}
 		}
 		finally
@@ -1694,27 +1736,73 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		return safe;
 	}
 
-	/// <summary>Whether the log holds an event past the acknowledged one that the master neither sent nor answered in this run.</summary>
+	/// <summary>The streams the log holds: a clear takes them all. A log that cannot tell holds this connection's.</summary>
+	async Task<List<Guid>> ReadStreamIdsAsync(CancellationToken cancellationToken)
+		=> _storage is IEventStreamIndex index ? await index.EnumerateStreamIdsAsync(cancellationToken).ToListAsync(cancellationToken) : [StreamKey];
+
+	/// <summary>
+	/// An edit just made is on its way to the master: its answer is waited for, at most that long, before a resync is refused over it.
+	/// Offline no answer comes.
+	/// </summary>
+	async Task WaitForAnswersAsync(TimeSpan wait, CancellationToken cancellationToken)
+	{
+		var limit = Task.Delay(wait, cancellationToken);
+		var waiting = true;
+		while (waiting)
+		{
+			Task answered;
+			lock (_skipSet)
+			{
+				answered = _nextAnswer.Task; // taken before the look: an answer that comes during it ends the wait below
+			}
+			waiting = IsOnline && !_ended && !limit.IsCompleted && await HoldsUnansweredEventsAsync(cancellationToken);
+			if (waiting)
+			{
+				await Task.WhenAny(answered, limit);
+			}
+		}
+	}
+
+	// Under _skipSet. Completes with the master's next answer to an own event.
+	TaskCompletionSource _nextAnswer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+	/// <summary>Whether the log holds, in any stream, an event past the acknowledged one that the master neither sent nor answered in this run.</summary>
 	async Task<bool> HoldsUnansweredEventsAsync(CancellationToken cancellationToken)
 	{
 		var unanswered = false;
 		try
 		{
-			await using var events = _storage.ReadStreamAsync(StreamKey, _eventReplicationState.LastSequenceFromMe, cancellationToken).GetAsyncEnumerator(cancellationToken);
-			while (!unanswered && await events.MoveNextAsync())
+			var streams = await ReadStreamIdsAsync(cancellationToken);
+			for (var i = 0; !unanswered && i < streams.Count; i++)
 			{
-				var ev = events.Current;
-				lock (_skipSet)
-				{
-					unanswered = ev is not StreamSnapshotEvent && !_heldByMaster.Contains(ev.EventId) && !_answered.Contains(ev.EventId);
-				}
+				// This connection's cursor is its own stream's, or the only one's when the master names the stream. Another stream's is the saved one.
+				var own = streams[i] == StreamKey || streams[i] == default || StreamKey == default && streams.Count == 1;
+				var after = own ? _eventReplicationState.LastSequenceFromMe
+					: _stateStore is null ? default
+					: (await _stateStore.LoadAsync(streams[i], cancellationToken))?.LastSequenceFromMe ?? default;
+				unanswered = await HoldsUnansweredEventsAsync(streams[i], after, cancellationToken);
 			}
 		}
-		catch (SbxDeserializationException ex)
+		catch (Exception ex) when (ex is not OperationCanceledException) // whatever the storage throws over a record it cannot read
 		{
 			// It may be an edit the master never had: dropping it is the person's choice, not this service's.
-			EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} holds a record this build cannot read after the last one the master acknowledged; the log is kept.");
+			EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} could not be read after the last event the master acknowledged; the log is kept.");
 			unanswered = true;
+		}
+		return unanswered;
+	}
+
+	async Task<bool> HoldsUnansweredEventsAsync(Guid streamId, Guid after, CancellationToken cancellationToken)
+	{
+		var unanswered = false;
+		await using var events = _storage.ReadStreamAsync(streamId, after, cancellationToken).GetAsyncEnumerator(cancellationToken);
+		while (!unanswered && await events.MoveNextAsync())
+		{
+			var ev = events.Current;
+			lock (_skipSet)
+			{
+				unanswered = ev is not StreamSnapshotEvent && !_heldByMaster.Contains(ev.EventId) && !_answered.Contains(ev.EventId);
+			}
 		}
 		return unanswered;
 	}
@@ -1754,9 +1842,10 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	/// <summary>
 	/// Before the run starts, and before anything reads the log: a local log holding more than <see cref="EventReplicationConfig.StartFreshAfter"/>
-	/// events is cleared when the master has acknowledged everything in it and every other page over it let go, so this load takes the
-	/// master's snapshot instead of replaying the log. It then holds the log alone until this run stores the snapshot (at most 10 s),
-	/// so another page's write never comes before it. Anything else keeps the log, and the load replays it as before. True when cleared.
+	/// events is cleared when it holds this stream alone, the master has acknowledged everything in it and can be reached, this client
+	/// takes snapshots, and every other page over it let go: this load then takes the master's snapshot instead of replaying the log. It
+	/// holds the log alone until this run stores the snapshot (at most 10 s), and this page's own edits wait as long, so nothing comes
+	/// before it. Anything else keeps the log, and the load replays it as before. True when cleared.
 	/// </summary>
 	public async Task<bool> StartFreshIfLongAsync(CancellationToken cancellationToken = default)
 	{
@@ -1767,7 +1856,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			if (held > _config.StartFreshAfter)
 			{
 				var saved = _stateStore is null ? null : await _stateStore.LoadAsync(StreamKey, cancellationToken);
-				var kept = await FindWhyKeptAsync(saved, cancellationToken); // asked before the other pages are: none lets go for nothing
+				var kept = !TakesSnapshots ? "kept, this client takes no snapshots"
+					: await FindWhyKeptAsync(saved, cancellationToken) // asked before the other pages are: none lets go for nothing
+					?? (await CanReachMasterAsync(cancellationToken) ? null : "kept, the master cannot be reached");
 				if (kept is null)
 				{
 					var nodeId = saved!.MyNodeId; // the run has not loaded it yet
@@ -1814,7 +1905,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 		catch (TimeoutException ex)
 		{
-			// Tolerable: the other pages have the log again, and what they write comes before the snapshot, which costs a replay.
+			// Tolerable: nothing is lost, the master holds it all. The other pages let go and write nothing before they reload; an edit made in
+			// this one now comes before the snapshot, and shows as it was until the next resync (TODO.md, "Client log compaction").
 			EmergencyLog.Default.LogWarning(ex, $"EventReplicationService: no snapshot of stream {StreamKey} within {RefillWait.TotalSeconds:F0} s of the fresh start; the other pages have the log again.");
 			refilled = false;
 		}
@@ -1833,6 +1925,34 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 	}
 
+	/// <summary>Whether a cold run of this client asks the master for a snapshot.</summary>
+	bool TakesSnapshots => _config.RequestSnapshot
+		&& _foldsSnapshots
+		&& StreamKey != default
+		&& _config.HelloKind is ReplicationHelloKind.UserDefaultMainStream or ReplicationHelloKind.SubscribeTo;
+
+	/// <summary>Opens a connection to the master and closes it unused: offline, the local log is all this client has.</summary>
+	async Task<bool> TryReachMasterAsync(CancellationToken cancellationToken)
+	{
+		var reached = false;
+		using var socket = new ClientWebSocket();
+		_config.ConfigureSocket?.Invoke(socket.Options);
+		using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+		limit.CancelAfter(ReachWait);
+		try
+		{
+			await socket.ConnectAsync(_config.ResolveEndpointUri().AddVersionQuery(), limit.Token);
+			reached = true;
+			await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, null, limit.Token);
+		}
+		catch (Exception ex) when (ex is WebSocketException or HttpRequestException or IOException || ex is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+		{
+			// Tolerable: not reached, the log is kept; reached but not closed politely, the socket is dropped.
+			EmergencyLog.Default.LogInformation(ex, $"EventReplicationService: the master was {(reached ? "reached" : "not reached")} before a fresh start of stream {StreamKey}: {ex.Message}");
+		}
+		return reached;
+	}
+
 	/// <summary>Why a long log must stay: what clearing it could lose. Null when nothing.</summary>
 	async Task<string?> FindWhyKeptAsync(EventReplicationState? saved, CancellationToken cancellationToken)
 	{
@@ -1845,15 +1965,19 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			try
 			{
-				if (await _storage.ReadStreamAsync(StreamKey, saved.LastSequenceFromMe, cancellationToken).AnyAsync(cancellationToken))
+				if ((await ReadStreamIdsAsync(cancellationToken)).Any(stream => stream != StreamKey && stream != default))
+				{
+					kept = "kept, it holds another stream's events too";
+				}
+				else if (await _storage.ReadStreamAsync(StreamKey, saved.LastSequenceFromMe, cancellationToken).AnyAsync(cancellationToken))
 				{
 					kept = "kept, it holds events after the last one the master acknowledged";
 				}
 			}
-			catch (SbxDeserializationException ex)
+			catch (Exception ex) when (ex is not OperationCanceledException) // whatever the storage throws over a record it cannot read
 			{
-				EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} holds a record this build cannot read after the last one the master acknowledged.");
-				kept = "kept, it holds an event this build cannot read after the last one the master acknowledged";
+				EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} could not be read after the last event the master acknowledged.");
+				kept = "kept, it could not be read after the last event the master acknowledged";
 			}
 		}
 		return kept;
@@ -1902,13 +2026,28 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	async Task TellReleasedAsync(Task<bool> wasReset)
 	{
+		var reset = false;
 		try
 		{
-			LocalLogReleased?.Invoke(await wasReset);
+			reset = await wasReset;
 		}
-		catch (Exception ex) // a listener's, or the page's script's: nothing else awaits it
+		catch (Exception ex) // told all the same: the run has ended
 		{
-			EmergencyLog.Default.LogError(ex, $"EventReplicationService: this page let go of the local log of stream {StreamKey}, and telling it so failed.");
+			EmergencyLog.Default.LogError(ex, $"EventReplicationService: whether the local log of stream {StreamKey} was cleared while this page let go is not known.");
+		}
+		Action<bool>? listeners;
+		lock (_releaseGate)
+		{
+			_released = reset;
+			listeners = _localLogReleased;
+		}
+		try
+		{
+			listeners?.Invoke(reset);
+		}
+		catch (Exception ex) // a listener's: nothing else awaits it
+		{
+			EmergencyLog.Default.LogError(ex, $"EventReplicationService: a listener failed on hearing that this page let go of the local log of stream {StreamKey}.");
 		}
 	}
 

@@ -12,7 +12,7 @@ namespace Synqra.AppendStorage.BlobStorage;
 /// <see cref="Event.EventId"/>, checked and written in one transaction. Tabs sharing the store then agree on one arrival
 /// order and keep one copy of each event without talking to each other. Over any other blob store it appends as the base.
 /// </summary>
-public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, IMetadataStorage, ISharedAppendStorage
+public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequence)>, IEventSequenceTail, IEventIdIndex, IPeerAppendStorage, IMetadataStorage, ISharedAppendStorage, IEventStreamIndex
 {
 	readonly IBlobStorage<(Guid Stream, Guid Sequence)> _blobStorage;
 	readonly ITailAppendBlobStorage<(Guid Stream, Guid Sequence)>? _tailAppend;
@@ -207,6 +207,26 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 			await foreach (var ev in GetAllAsync(default, cancellationToken))
 			{
 				yield return ev.EventId;
+			}
+		}
+	}
+
+	/// <summary>One key read for each stream: keys sort by stream, so the next stream's first key follows the last one this stream can have.</summary>
+	async IAsyncEnumerable<Guid> IEventStreamIndex.EnumerateStreamIdsAsync([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+	{
+		(Guid Stream, Guid Sequence) after = default;
+		var more = true;
+		while (more)
+		{
+			more = false;
+			await foreach (var key in _blobStorage.EnumerateKeysAsync(null, after, cancellationToken).Take(1))
+			{
+				more = true;
+				after = (key.Stream, Guid.AllBitsSet);
+				if (!_blobStorage.IsMetadataKey(key))
+				{
+					yield return key.Stream;
+				}
 			}
 		}
 	}

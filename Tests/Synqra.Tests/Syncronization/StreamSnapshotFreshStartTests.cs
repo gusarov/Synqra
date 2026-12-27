@@ -5,6 +5,7 @@ using Microsoft.Extensions.Hosting;
 using Synqra.AppendStorage;
 using Synqra.AppendStorage.BlobStorage;
 using Synqra.BinarySerializer;
+using Synqra.Tests.SampleModels.Syncronization;
 using Synqra.Tests.Simulator;
 using TUnit.Assertions.Extensions;
 
@@ -37,16 +38,21 @@ internal partial class StreamSnapshotSyncronizationTests
 		await Task.Delay(300);
 		await Assert.That(late.IsCompleted).IsFalse().Because("the other tab's write waits for the snapshot");
 		await Assert.That(released.Task.IsCompleted).IsFalse();
+		var fresh = await starting;
+		var id = fresh.StoreContext.IdProvider.CreateComponentId();
+		var own = AddAsync(fresh.StoreContext, id, id, new SnapshotSceneNode { Name = "made while loading", Size = 1, });
+		await Task.Delay(300);
+		await Assert.That(own.IsCompleted).IsFalse().Because("the fresh tab's own edit waits too: it must not come before the snapshot");
 		hold.Release();
 
-		var fresh = await starting;
+		await own;
 		await WaitForSnapshotsAsync(fresh, 1);
 		await Assert.That(await released.Task.WaitAsync(TimeSpan.FromSeconds(5))).IsTrue().Because("the hold ends with the snapshot, not with its time limit");
 		await Assert.ThrowsAsync<InvalidOperationException>(async () => await late);
 		await Assert.That((await ReadLogAsync(fresh)).First() is StreamSnapshotEvent).IsTrue().Because("the snapshot is the new log's first record");
 		await ExpectSameSceneAsync(fresh, master, "the fresh tab holds the master's scene");
 		await RenameAsync(fresh.StoreContext, ids[4], "written after");
-		await WaitForNamesAsync(master, "sent before", "written after");
+		await WaitForNamesAsync(master, "sent before", "made while loading", "written after");
 		await Assert.That((await DescribeAsync(master)).Contains("too late")).IsFalse();
 
 		await EndTabAsync(other);
