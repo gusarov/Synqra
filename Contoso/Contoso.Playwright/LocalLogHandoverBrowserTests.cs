@@ -220,13 +220,11 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		var random = new Random(seed);
 		var context = await NewContext();
 		var pages = new List<IPage>();
+		var names = new List<string>();
 		for (var i = 0; i < 3; i++)
 		{
-			var page = await context.NewPageAsync();
-			await page.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
-			await LoadScriptAsync(page);
-			await page.EvaluateAsync(RandomTabScript, i);
-			pages.Add(page);
+			names.Add($"{i}g0");
+			pages.Add(await OpenRandomTabAsync(context, names[i]));
 		}
 		var stored = new HashSet<string>();
 		var refused = new HashSet<string>();
@@ -238,10 +236,25 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		for (var round = 0; round < rounds; round++)
 		{
 			var steps = pages.Select(_ => Enumerable.Range(0, random.Next(3, 8)).Select(_ => PickStep(random)).ToArray()).ToArray();
-			history.Add($"round {round}: {string.Join(" | ", steps.Select(x => string.Join(" ", x)))}");
-			var playing = Task.WhenAll(pages.Select((page, i) => page.EvaluateAsync<TabRound>("steps => tab.play(steps)", steps[i])));
+			var dying = random.Next(100) < 15 ? random.Next(pages.Count) : -1; // the tab is closed in the middle of whatever it does
+			var dies = random.Next(0, 150);
+			history.Add($"round {round}: {string.Join(" | ", steps.Select(x => string.Join(" ", x)))}{(dying < 0 ? "" : $"; tab {dying} dies after {dies} ms")}");
+			var playing = Task.WhenAll(pages.Select((page, i) => PlayAsync(page, steps[i])));
+			if (dying >= 0)
+			{
+				await Task.Delay(dies);
+				await pages[dying].CloseAsync();
+			}
 			Assert.That(await Task.WhenAny(playing, Task.Delay(20_000)), Is.SameAs(playing), Tell("a page does not answer"));
 			var results = await playing;
+			if (dying >= 0)
+			{
+				// What the dead one was told is not known: its keys of this round are in no list. What a clear of its own may have taken is.
+				var dead = names[dying];
+				names[dying] = $"{dying}g{round + 1}";
+				pages[dying] = await OpenRandomTabAsync(context, names[dying]);
+				seen.UnionWith(await pages[dying].EvaluateAsync<string[]>("dead => Object.keys(localStorage).filter(key => key.startsWith(`clearing:${dead}:`)).flatMap(key => JSON.parse(localStorage.getItem(key)))", dead));
+			}
 			foreach (var result in results)
 			{
 				Assert.That(result.Hangs, Is.Empty, Tell("a write or a clear never ended"));
@@ -250,8 +263,8 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 				seen.UnionWith(result.Seen);
 				clears += result.Clears;
 			}
-			var locks = await pages[0].EvaluateAsync<string>("() => tab.locks()");
-			Assert.That(locks, Is.EqualTo("3 shared"), Tell("a lock leaked, or one is missing"));
+			var locks = await pages[0].EvaluateAsync<string>("tries => tab.locks(tries)", dying >= 0 ? 600 : 60); // a closed tab's locks go once the browser has torn it down: seconds, under load
+			Assert.That(locks, Is.EqualTo("3 shared"), Tell($"a lock leaked, or one is missing: {locks}"));
 			var log = (await ReadKeysAsync(pages[0])).ToHashSet();
 			Assert.That(stored.Where(key => !log.Contains(key) && !seen.Contains(key)), Is.Empty, Tell("told it is stored, and no clear saw it"));
 			Assert.That(log.Where(refused.Contains), Is.Empty, Tell("told it is not stored, and it is"));
@@ -261,7 +274,8 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 				{
 					await pages[i].ReloadAsync();
 					await LoadScriptAsync(pages[i]);
-					await pages[i].EvaluateAsync(RandomTabScript, i);
+					names[i] = $"{i}r{round + 1}";
+					await pages[i].EvaluateAsync(RandomTabScript, names[i]);
 				}
 			}
 		}
@@ -273,7 +287,43 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 	string PickStep(Random random)
 	{
 		var pick = random.Next(100);
-		return pick < 40 ? "write" : pick < 52 ? "freeze" : pick < 64 ? "resume" : pick < 82 ? "clear" : pick < 90 ? "close" : $"wait{random.Next(5, 60)}";
+		return pick < 36 ? "write"
+			: pick < 45 ? "freeze"
+			: pick < 49 ? "pagehide"
+			: pick < 58 ? "resume"
+			: pick < 62 ? "pageshow"
+			: pick < 78 ? "clear"
+			: pick < 85 ? "close"
+			: pick < 88 ? "decline"
+			: pick < 91 ? "failget"
+			: pick < 94 ? "slow"
+			: $"wait{random.Next(5, 60)}"
+			;
+	}
+
+	async Task<IPage> OpenRandomTabAsync(IBrowserContext context, string name)
+	{
+		var page = await context.NewPageAsync();
+		await page.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+		await LoadScriptAsync(page);
+		await page.EvaluateAsync(RandomTabScript, name);
+		return page;
+	}
+
+	/// <summary>The tab's round; of a tab closed in the middle of it, nothing.</summary>
+	async Task<TabRound> PlayAsync(IPage page, string[] steps)
+	{
+		TabRound result;
+		try
+		{
+			result = await page.EvaluateAsync<TabRound>("steps => tab.play(steps)", steps);
+		}
+		catch (PlaywrightException ex) when (page.IsClosed)
+		{
+			TestContext.Out.WriteLine($"a tab was closed in its round, as the round asked: {ex.Message}"); // tolerable: that is the step
+			result = new TabRound();
+		}
+		return result;
 	}
 
 	sealed class TabRound
@@ -295,20 +345,45 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		"""
 		index => {
 			let clearing = null; // as the event log does: this tab's own edits wait while it clears, and those under way end before its check
+			let failGets = 0, openDelay = 0; // IndexedDB at its worst: the reset count cannot be read, the database opens slowly
+			const get = IDBObjectStore.prototype.get;
+			IDBObjectStore.prototype.get = function (key) {
+				if (key === '#synqra-epoch' && failGets > 0) { failGets--; throw new Error('injected: the reset count cannot be read'); }
+				return get.call(this, key);
+			};
+			const open = indexedDB.open.bind(indexedDB);
+			IDBFactory.prototype.open = function (...args) {
+				if (openDelay === 0) { return open(...args); }
+				const late = {};
+				setTimeout(() => {
+					const request = open(...args);
+					for (const kind of ['onsuccess', 'onerror', 'onblocked', 'onupgradeneeded']) {
+						request[kind] = event => {
+							if (request.readyState === 'done') { late.result = request.result; late.error = request.error; }
+							late[kind]?.(event);
+						};
+					}
+				}, openDelay);
+				return late;
+			};
 			const page = Math.random().toString(36).slice(2, 8);
 			let count = 0;
 			const bounded = (promise, ms) => Promise.race([promise, new Promise(done => setTimeout(() => done('hangs'), ms))]);
 			const pause = ms => new Promise(done => setTimeout(done, ms));
-			tab.locks = async () => {
+			tab.locks = async tries => {
 				let state = await navigator.locks.query();
-				for (let i = 0; i < 60 && (state.pending.length > 0 || state.held.length !== 3); i++) {
+				for (let i = 0; i < tries && (state.pending.length > 0 || state.held.length !== 3); i++) {
 					await pause(50);
 					state = await navigator.locks.query();
 				}
-				return state.held.length + ' ' + [...new Set(state.held.map(x => x.mode))].join() + (state.pending.length > 0 ? `, ${state.pending.length} waiting` : '');
+				const tell = locks => locks.map(x => `${x.name.split(':')[0]}/${x.mode}/${x.clientId.slice(0, 6)}`).join(' ');
+				const summary = state.held.length + ' ' + [...new Set(state.held.map(x => x.mode))].join() + (state.pending.length > 0 ? `, ${state.pending.length} waiting` : '');
+				return summary === '3 shared' ? summary : `${summary}: held ${tell(state.held)}; waiting ${tell(state.pending)}`;
 			};
 			tab.play = async steps => {
 				const result = { stored: [], refused: [], seen: [], hangs: [], clears: 0, stale: false };
+				tab.declines = false;
+				Object.keys(localStorage).filter(key => key.startsWith(`clearing:${index}:`)).forEach(key => localStorage.removeItem(key)); // the last round's were told
 				const writes = new Set(), ends = [];
 				const write = async () => {
 					const key = `t${index}-${page}-${count++}`;
@@ -323,11 +398,13 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 						let done;
 						clearing = new Promise(end => done = end);
 						let handle = null;
+						const note = `clearing:${index}:${count++}`; // outlives the tab: one closed later in the round cannot say what its clears took
 						try {
 							handle = await tab.script.acquireAlone(tab.db, 'blobs', 250);
 							if (handle !== null) {
 								await Promise.all(writes);
 								const seen = Array.from(await tab.script.getKeys(tab.db, 'blobs', 'log', null, false, 10000));
+								localStorage.setItem(note, JSON.stringify(seen));
 								if (await tab.script.clearAlone(tab.db, 'blobs', 'log', handle)) {
 									result.clears++;
 									result.seen.push(...seen);
@@ -347,11 +424,16 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 					if (step === 'write') { ends.push([step, write()]); }
 					else if (step === 'clear') { ends.push([step, clear()]); }
 					else if (step === 'freeze' || step === 'resume') { document.dispatchEvent(new Event(step)); }
+					else if (step === 'pagehide' || step === 'pageshow') { window.dispatchEvent(Object.assign(new Event(step), { persisted: true })); }
+					else if (step === 'decline') { tab.declines = !tab.declines; }
+					else if (step === 'failget') { failGets = 1 + Math.floor(Math.random() * 2); }
+					else if (step === 'slow') { openDelay = 1 + Math.random() * 60; }
 					else if (step === 'close') { ends.push([step, tab.script.closeDatabase(tab.db)]); }
 					else { await pause(+step.slice(4)); }
 					await pause(Math.random() * 8);
 				}
 				document.dispatchEvent(new Event('resume'));
+				openDelay = 0;
 				ends.push(['open', tab.listen()]);
 				for (const [step, end] of ends) {
 					if (await bounded(end.then(() => 'ended', () => 'failed'), 9000) === 'hangs') { result.hangs.push(step); }
@@ -372,6 +454,92 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 	{
 		await page.WaitForFunctionAsync("async () => (await navigator.locks.query()).pending.length === 0");
 		return await page.EvaluateAsync<int>("async () => (await navigator.locks.query()).held.length");
+	}
+
+	/// <summary>
+	/// The clearing tab's connection was dropped, and opens again slowly. Meanwhile the tab loses the lock, and the other tab writes. The
+	/// clear then deletes nothing: it looks again inside its transaction.
+	/// </summary>
+	[TestCase("freeze")]
+	[TestCase("release")]
+	public async Task Should_clear_nothing_once_the_lock_was_lost_while_the_database_opened(string how)
+	{
+		var (first, second) = await OpenTwoTabsAsync();
+		await first.EvaluateAsync("async () => { window.handle = await tab.script.acquireAlone(tab.db, 'blobs', 1500); }");
+		Assert.That(await first.EvaluateAsync<string?>("() => window.handle"), Is.Not.Null);
+		// A version change, as an upgrade makes it: every connection of the library closes, and the next use opens a new one.
+		await second.EvaluateAsync("() => new Promise((done, fail) => { const raising = indexedDB.open(tab.db, 50); raising.onsuccess = () => { raising.result.close(); done(); }; raising.onerror = () => fail(raising.error); })");
+		await first.EvaluateAsync(
+			"""
+			() => {
+				const open = indexedDB.open.bind(indexedDB);
+				IDBFactory.prototype.open = function (...args) {
+					const late = {};
+					setTimeout(() => { const request = open(...args); request.onsuccess = event => { late.result = request.result; late.onsuccess(event); }; request.onerror = event => { late.error = request.error; late.onerror(event); }; }, 1500);
+					return late;
+				};
+				window.wiping = tab.script.clearAlone(tab.db, 'blobs', 'log', window.handle);
+			}
+			""");
+
+		await first.EvaluateAsync(how == "freeze" ? "() => document.dispatchEvent(new Event('freeze'))" : "() => tab.script.releaseAlone(tab.db, window.handle)");
+		await second.EvaluateAsync("() => tab.add('of the other tab')");
+
+		Assert.That(await first.EvaluateAsync<bool>("() => window.wiping"), Is.False, "nothing was cleared, and its caller hears so");
+		Assert.That(await ReadKeysAsync(second), Is.EqualTo(new[] { "of the other tab", "old" }));
+		await first.EvaluateAsync("() => { document.dispatchEvent(new Event('resume')); return tab.add('after'); }");
+		Assert.That(await ReadKeysAsync(second), Is.EqualTo(new[] { "after", "of the other tab", "old" }), "neither tab's copy is gone: both write on");
+		Assert.That(await second.EvaluateAsync<bool>("() => tab.told.includes(true)"), Is.False);
+	}
+
+	/// <summary>
+	/// A tab could not read the reset count when it opened. Asked to let go, it reads it first, so back after the clear it knows its copy
+	/// is gone; while it still cannot read it, it keeps the database.
+	/// </summary>
+	[TestCase(1, true)]
+	[TestCase(2, false)]
+	public async Task Should_let_go_only_with_a_reset_count_to_compare_once_back(int failures, bool letsGo)
+	{
+		var context = await NewContext();
+		var first = await context.NewPageAsync();
+		var second = await context.NewPageAsync();
+		await second.AddInitScriptAsync($"{{ const get = IDBObjectStore.prototype.get; let left = {failures}; IDBObjectStore.prototype.get = function (key) {{ if (key === '#synqra-epoch' && left-- > 0) {{ throw new Error('injected'); }} return get.call(this, key); }}; }}");
+		foreach (var page in new[] { first, second })
+		{
+			await page.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+			await LoadScriptAsync(page);
+		}
+		await first.EvaluateAsync("() => tab.add('old')");
+		Assert.That(await ReadKeysAsync(second), Is.EqualTo(new[] { "old" }), "the tab works, its count unread");
+
+		Assert.That(await ClearAsync(first), Is.EqualTo(letsGo));
+
+		var written = await second.EvaluateAsync<string>("() => tab.add('over the old copy').then(() => 'stored', e => e.message)");
+		if (letsGo)
+		{
+			Assert.That(written, Does.Contain("another page cleared this local log"));
+			await second.WaitForFunctionAsync("() => tab.told.length === 1 && tab.told[0]");
+			Assert.That(await ReadKeysAsync(first), Is.Empty);
+		}
+		else
+		{
+			Assert.That(written, Is.EqualTo("stored"));
+			Assert.That(await ReadKeysAsync(first), Is.EqualTo(new[] { "old", "over the old copy" }));
+		}
+	}
+
+	/// <summary>The time a tab is away is not the write's time: what was written as the tab froze is stored once the tab is back.</summary>
+	[Test]
+	public async Task Should_store_a_write_that_waited_through_a_freeze_longer_than_its_time_limit()
+	{
+		var (first, _) = await OpenTwoTabsAsync();
+		await first.EvaluateAsync("() => { document.dispatchEvent(new Event('freeze')); window.late = tab.add('as it froze').then(() => 'stored', e => e.message); }");
+
+		await Task.Delay(32_000);
+		await first.EvaluateAsync("() => document.dispatchEvent(new Event('resume'))");
+
+		Assert.That(await first.EvaluateAsync<string>("() => window.late"), Is.EqualTo("stored"));
+		Assert.That(await ReadKeysAsync(first), Is.EqualTo(new[] { "as it froze", "old" }));
 	}
 
 	/// <summary>The wipe of a log that cannot be listed asks nobody. The other tab's next write is refused all the same, in its own transaction.</summary>
