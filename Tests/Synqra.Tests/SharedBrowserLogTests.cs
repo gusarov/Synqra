@@ -233,7 +233,8 @@ public class SharedBrowserLogTests : TestsStateManagement
 		var tabs = await OpenTwoTabsAsync(streamId);
 		await AppendNodesAsync(OpenLog(Store.OpenTab()), streamId, 1); // no replication over it: nobody declines
 
-		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Busy).Because("B sees the unsent edit too and keeps the log");
+		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.NotSafe).Because("this page sees the unsent edit itself, before it asks B");
+		await Assert.That(await tabs.TabB.AnswerReleaseAsync()).IsFalse().Because("B sees the unsent edit too and keeps the log");
 		tabs.TabB.Close();
 		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.NotSafe);
 		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4);
@@ -252,10 +253,17 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(fresh!.InnerException).IsNotNull().Because("the storage's own exception is there to look into");
 		await Assert.That(Store.Count).IsEqualTo(4);
 		await Assert.That(await tabs.TabB.AnswerReleaseAsync()).IsFalse().Because("asked by another tab, it keeps the log over the same record");
-		tabs.TabB.Close();
+		var asked = 0;
+		tabs.TabB.YieldRequested += _ =>
+		{
+			asked++;
+			return Task.CompletedTask;
+		};
 		var resync = await Assert.ThrowsAsync<InvalidOperationException>(async () => await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1)));
 		await Assert.That(resync!.InnerException).IsNotNull();
+		await Assert.That(asked).IsEqualTo(0).Because("this page's own log is checked first: the other tab would decline over the same record, and the answer would be busy for ever");
 		await Assert.That(Store.Count).IsEqualTo(4);
+		tabs.TabB.Close();
 
 		var last = await AppendNodesAsync(tabs.LogA, streamId, 1);
 		using var acknowledged = CreateReplication(tabs.LogA, streamId, tabs.StateA, startFreshAfter: 0, new EventReplicationState { LastSequenceFromMe = last.SequenceId, });

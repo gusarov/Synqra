@@ -258,6 +258,7 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 			foreach (var result in results)
 			{
 				Assert.That(result.Hangs, Is.Empty, Tell("a write or a clear never ended"));
+				Assert.That(result.OverOld, Is.Empty, Tell("a write begun after another tab's clear was stored by a tab still showing the old copy"));
 				stored.UnionWith(result.Stored);
 				refused.UnionWith(result.Refused);
 				seen.UnionWith(result.Seen);
@@ -336,6 +337,8 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 
 		public string[] Hangs { get; set; } = [];
 
+		public string[] OverOld { get; set; } = [];
+
 		public int Clears { get; set; }
 
 		public bool Stale { get; set; }
@@ -368,6 +371,18 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 			};
 			const page = Math.random().toString(36).slice(2, 8);
 			let count = 0;
+			// How many clears this tab's copy has seen. A tab counts a clear of its own while it still holds the lock alone, and no
+			// other tab takes the database in that time. So a write that begins with the count past the tab's own began after that
+			// clear: stored, it landed over the old copy.
+			const clears = () => +(localStorage.getItem('clears') ?? 0);
+			let copyOf = clears();
+			// A tab's copy begins when it first holds the database: the tab reads the log, which takes the database, and counts from
+			// there. Once it closes the database its next use opens a new copy at a moment nobody sees: unknown (never old) until a
+			// write begun after the close is stored, which the tab did holding the database, or the round's end, where it reads again.
+			const unknown = Infinity;
+			let closing = null, closes = 0;
+			const takeCopy = () => tab.script.getKeys(tab.db, 'blobs', 'log', null, false, 10000).then(() => { copyOf = clears(); }, () => { copyOf = unknown; });
+			takeCopy();
 			const bounded = (promise, ms) => Promise.race([promise, new Promise(done => setTimeout(() => done('hangs'), ms))]);
 			const pause = ms => new Promise(done => setTimeout(done, ms));
 			tab.locks = async tries => {
@@ -381,14 +396,20 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 				return summary === '3 shared' ? summary : `${summary}: held ${tell(state.held)}; waiting ${tell(state.pending)}`;
 			};
 			tab.play = async steps => {
-				const result = { stored: [], refused: [], seen: [], hangs: [], clears: 0, stale: false };
+				const result = { stored: [], refused: [], seen: [], hangs: [], overOld: [], clears: 0, stale: false };
 				tab.declines = false;
 				Object.keys(localStorage).filter(key => key.startsWith(`clearing:${index}:`)).forEach(key => localStorage.removeItem(key)); // the last round's were told
 				const writes = new Set(), ends = [];
 				const write = async () => {
 					const key = `t${index}-${page}-${count++}`;
 					while (clearing) { await clearing; }
-					const writing = tab.add(key).then(() => result.stored.push(key), () => result.refused.push(key));
+					const old = clears() > copyOf;
+					const reopens = copyOf === unknown && closing === null, closed = closes;
+					const writing = tab.add(key).then(() => {
+						result.stored.push(key);
+						if (old) { result.overOld.push(key); }
+						if (reopens && copyOf === unknown && closes === closed) { copyOf = clears(); }
+					}, () => result.refused.push(key));
 					writes.add(writing);
 					await writing;
 					writes.delete(writing);
@@ -398,6 +419,7 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 						let done;
 						clearing = new Promise(end => done = end);
 						let handle = null;
+						const closed = closes;
 						const note = `clearing:${index}:${count++}`; // outlives the tab: one closed later in the round cannot say what its clears took
 						try {
 							handle = await tab.script.acquireAlone(tab.db, 'blobs', 250);
@@ -408,6 +430,8 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 								if (await tab.script.clearAlone(tab.db, 'blobs', 'log', handle)) {
 									result.clears++;
 									result.seen.push(...seen);
+									localStorage.setItem('clears', clears() + 1);
+									copyOf = closes === closed ? clears() : unknown; // closed while it cleared: its next use opens another copy
 									await pause(Math.random() * 30); // the refill
 								}
 							}
@@ -428,7 +452,13 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 					else if (step === 'decline') { tab.declines = !tab.declines; }
 					else if (step === 'failget') { failGets = 1 + Math.floor(Math.random() * 2); }
 					else if (step === 'slow') { openDelay = 1 + Math.random() * 60; }
-					else if (step === 'close') { ends.push([step, tab.script.closeDatabase(tab.db)]); }
+					else if (step === 'close') {
+						const closed = closing = tab.script.closeDatabase(tab.db).finally(() => { closing = closing === closed ? null : closing; });
+						ends.push([step, closed]);
+						copyOf = unknown;
+						closes++;
+						failGets = Math.random() < 0.5 ? 1 : failGets; // the new copy often begins with a reset count it cannot read
+					}
 					else { await pause(+step.slice(4)); }
 					await pause(Math.random() * 8);
 				}
@@ -438,7 +468,11 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 				for (const [step, end] of ends) {
 					if (await bounded(end.then(() => 'ended', () => 'failed'), 9000) === 'hangs') { result.hangs.push(step); }
 				}
-				if (await bounded(tab.add(`t${index}-${page}-last${count++}`).then(() => 'ended', e => e.message.includes('Reload') ? 'stale' : 'failed'), 9000) === 'hangs') { result.hangs.push('last write'); }
+				const old = clears() > copyOf; // once the tab's own clears ended, before it reads again: its last write is one more over the copy it had
+				const last = await bounded(tab.add(`t${index}-${page}-last${count++}`).then(() => 'ended', e => e.message.includes('Reload') ? 'stale' : 'failed'), 9000);
+				if (last === 'ended' && old) { result.overOld.push('last write'); }
+				await takeCopy();
+				if (last === 'hangs') { result.hangs.push('last write'); }
 				else { result.stored.push(...Array.from(await tab.script.getKeys(tab.db, 'blobs', 'log', null, false, 10000)).filter(key => key.startsWith(`t${index}-${page}-last${count - 1}`))); }
 				result.stale = tab.told.includes(true);
 				return result;
@@ -528,6 +562,34 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		}
 	}
 
+	/// <summary>
+	/// A tab that could not read the reset count when it opened freezes before anyone asks it, and another tab clears. Back, it has no
+	/// count to compare for its copy: it cannot tell, so it writes nothing more.
+	/// </summary>
+	[Test]
+	public async Task Should_refuse_the_writes_of_a_tab_back_from_a_freeze_with_no_reset_count_for_its_copy()
+	{
+		var context = await NewContext();
+		var first = await context.NewPageAsync();
+		var second = await context.NewPageAsync();
+		await second.AddInitScriptAsync("{ const get = IDBObjectStore.prototype.get; let left = 1; IDBObjectStore.prototype.get = function (key) { if (key === '#synqra-epoch' && left-- > 0) { throw new Error('injected'); } return get.call(this, key); }; }");
+		foreach (var page in new[] { first, second })
+		{
+			await page.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+			await LoadScriptAsync(page);
+		}
+		await first.EvaluateAsync("() => tab.add('old')");
+		Assert.That(await ReadKeysAsync(second), Is.EqualTo(new[] { "old" }), "the tab works, its count unread");
+
+		await second.EvaluateAsync("() => document.dispatchEvent(new Event('freeze'))");
+		Assert.That(await ClearAsync(first), Is.True, "a frozen tab is not waited for");
+		await second.EvaluateAsync("() => document.dispatchEvent(new Event('resume'))");
+
+		Assert.That(await second.EvaluateAsync<string>("() => tab.add('over the old copy').then(() => 'stored', e => e.message)"), Does.Contain("another page cleared this local log"));
+		await second.WaitForFunctionAsync("() => tab.told.length === 1 && tab.told[0]");
+		Assert.That(await ReadKeysAsync(first), Is.Empty);
+	}
+
 	/// <summary>The time a tab is away is not the write's time: what was written as the tab froze is stored once the tab is back.</summary>
 	[Test]
 	public async Task Should_store_a_write_that_waited_through_a_freeze_longer_than_its_time_limit()
@@ -556,6 +618,10 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 
 		await first.EvaluateAsync("() => tab.script.clearStore(tab.db, 'blobs', 'log')");
 
+		if (told)
+		{
+			await second.WaitForFunctionAsync("() => tab.told.length === 1 && tab.told[0]", null, new() { Timeout = 5_000 }); // the message carries the new count: heard before any write
+		}
 		foreach (var write in new[] { "tab.add('late')", "tab.script.appendAtTail(tab.db, 'blobs', 'log', 'late', new Uint8Array([1]), null, 'tag', null, null)", "tab.script.appendBatchAtTail(tab.db, 'blobs', 'log', ['late'], [new Uint8Array([1])], [null], ['tag'], null, null)", })
 		{
 			Assert.That(await second.EvaluateAsync<string>($"() => {write}.then(() => 'stored', e => e.message)"), Does.Contain("another page cleared this local log"));

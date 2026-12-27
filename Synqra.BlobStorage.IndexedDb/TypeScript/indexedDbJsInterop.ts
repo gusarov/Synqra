@@ -175,6 +175,7 @@ class DatabaseHold {
     private owesAnswer = false; // the storage let go, and has not heard yet whether the database was cleared
     private toldStale = false;
     private backAt = 0; // when the page last came back from being away
+    private copied = false; // the page held the database before: what it shows is a copy of some reset count's log
     private readonly channel: BroadcastChannel | null;
 
     constructor(readonly databaseName: string, readonly objectStoreName: string) {
@@ -257,7 +258,8 @@ class DatabaseHold {
         }
     }
 
-    // A count that cannot be read counts as moved, once there is a copy: a page that cannot tell must not write.
+    // A count that cannot be read counts as moved, once there is a copy: a page that cannot tell must not write. So does a count
+    // read now by a page that had none for its copy (the first read failed, and it was away before anyone asked it).
     private async check(): Promise<void> {
         const turn = this.enter("checking", true);
         let now: number | null = null;
@@ -269,8 +271,9 @@ class DatabaseHold {
             }
         }
         if (turn === this.turn) {
-            this.stale = this.stale || (this.epoch !== null && now !== this.epoch);
+            this.stale = this.stale || (this.copied && (this.epoch === null || now !== this.epoch));
             this.epoch = now ?? this.epoch;
+            this.copied = true;
             this.enter("holding", true);
             this.tellBack();
             this.wake();
@@ -587,6 +590,7 @@ class DatabaseHold {
         const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
         const collection = transaction.objectStore(opened.objectStoreName);
         let wiped = false;
+        let written: number | null = null;
         ifNotCleared(this.databaseName, transaction, collection, now => {
             if (turn === null || turn === this.turn) {
                 wiped = true;
@@ -596,10 +600,11 @@ class DatabaseHold {
                 collection.delete(storeRange(storeName));
                 collection.delete(storeRange(`${storeName}${tagSuffix}`)); // its tags too, or a resync could not append the same events again
                 collection.put({ compoundKey: epochKey, storeName: epochKey, keyText: "", bin: new Uint8Array(0), json: String(now + 1) });
-                transaction.addEventListener("complete", () => { this.epoch = now + 1; }); // before any later transaction of this page runs
+                written = now + 1;
             }
         });
         await completion(transaction);
+        this.epoch = written ?? this.epoch; // before any later transaction of this page runs, and before the count is told to the others
         return wiped;
     }
 }
