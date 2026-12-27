@@ -1676,7 +1676,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 		else if (outcome == ClearOutcome.NotSafe)
 		{
-			throw new InvalidOperationException("The local log was not wiped: it holds edits the server has not answered, made in this page or in another one, or that cannot be read.");
+			throw new InvalidOperationException("The local log was not wiped: it holds edits the server has not answered, made in this page or in another one.");
 		}
 	}
 
@@ -1686,6 +1686,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// the reload is refused; the page reloads and takes the
 	/// master's snapshot. Busy or not safe, the run goes on as before. A run that ended already answers how it ended.
 	/// </summary>
+	/// <exception cref="InvalidOperationException">The log holds, past the acknowledged position, a record that cannot be read: nothing is cleared, and the storage's own exception is the inner one.</exception>
 	public async Task<ClearOutcome> TryClearLocalStorageAsync(TimeSpan wait, CancellationToken cancellationToken = default)
 	{
 		ClearOutcome outcome;
@@ -1789,9 +1790,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 		catch (Exception ex) when (ex is not OperationCanceledException) // whatever the storage throws over a record it cannot read
 		{
-			// It may be an edit the master never had: dropping it is the person's choice, not this service's.
-			EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} could not be read after the last event the master acknowledged; the log is kept.");
-			unanswered = true;
+			throw new LocalLogUnreadableException($"EventReplicationService: the local log of stream {StreamKey} cannot be read after the last event the master acknowledged. Nothing was cleared: the log is kept as it is, and the record has to be looked into.", ex);
 		}
 		return unanswered;
 	}
@@ -1851,6 +1850,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// holds the log alone until this run stores the snapshot (at most 10 s), and this page's own edits wait as long, so nothing comes
 	/// before it. Anything else keeps the log, and the load replays it as before. True when cleared.
 	/// </summary>
+	/// <exception cref="InvalidOperationException">The log holds, past the acknowledged position, a record that cannot be read: nothing is cleared, and the storage's own exception is the inner one.</exception>
 	public async Task<bool> StartFreshIfLongAsync(CancellationToken cancellationToken = default)
 	{
 		var cleared = false;
@@ -1982,8 +1982,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			}
 			catch (Exception ex) when (ex is not OperationCanceledException) // whatever the storage throws over a record it cannot read
 			{
-				EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} could not be read after the last event the master acknowledged.");
-				kept = "kept, it could not be read after the last event the master acknowledged";
+				throw new LocalLogUnreadableException($"EventReplicationService: the local log of stream {StreamKey} cannot be read after the last event the master acknowledged. Nothing was cleared: the log is kept as it is, and the record has to be looked into.", ex);
 			}
 		}
 		return kept;
@@ -1998,7 +1997,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	{
 		if (!_ended)
 		{
-			if (!request.WasReset.IsCompleted && await HoldsUnsentEditsAsync()) // answered already: cleared while this page was frozen, too late to decline
+			if (!request.WasReset.IsCompleted && await KeepsLogAsync()) // answered already: cleared while this page was frozen, too late to decline
 			{
 				request.Decline();
 			}
@@ -2018,6 +2017,23 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				_ = TellReleasedAsync(request.WasReset);
 			}
 		}
+	}
+
+	/// <summary>Whether this page declines another page's clear: over an unsent edit, or over a record it cannot read.</summary>
+	async Task<bool> KeepsLogAsync()
+	{
+		bool keeps;
+		try
+		{
+			keeps = await HoldsUnsentEditsAsync();
+		}
+		catch (LocalLogUnreadableException ex)
+		{
+			// Not rethrown: the asker is another page, and this page's answer is to keep the log. Its own reads and clears throw over the same record.
+			EmergencyLog.Default.LogError(ex, $"EventReplicationService: another page asked to clear the local log of stream {StreamKey}; declined, it holds a record that cannot be read.");
+			keeps = true;
+		}
+		return keeps;
 	}
 
 	async Task<bool> HoldsUnsentEditsAsync()

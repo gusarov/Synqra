@@ -239,7 +239,7 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4);
 	}
 
-	/// <summary>It may be an edit the master never had, so nothing drops it silently; one the master acknowledged holds nothing up.</summary>
+	/// <summary>A record that cannot be read is never cleared nor stepped over: the clear throws with the storage's own exception inside, and the log stays.</summary>
 	[Test]
 	public async Task Should_keep_a_log_whose_unacknowledged_end_it_cannot_read()
 	{
@@ -248,10 +248,13 @@ public class SharedBrowserLogTests : TestsStateManagement
 		var tail = await Store.ReadTailAsync(streamId);
 		await tabs.TabB.AppendAtTailAsync((streamId, Guid.CreateVersion7()), new byte[] { 2, 255, 255, 255, }, null, "damaged", tail);
 
-		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
+		var fresh = await Assert.ThrowsAsync<InvalidOperationException>(async () => await tabs.A.StartFreshIfLongAsync());
+		await Assert.That(fresh!.InnerException).IsNotNull().Because("the storage's own exception is there to look into");
 		await Assert.That(Store.Count).IsEqualTo(4);
-		tabs.TabB.Close(); // it declines over the same record
-		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.NotSafe);
+		await Assert.That(await tabs.TabB.AnswerReleaseAsync()).IsFalse().Because("asked by another tab, it keeps the log over the same record");
+		tabs.TabB.Close();
+		var resync = await Assert.ThrowsAsync<InvalidOperationException>(async () => await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1)));
+		await Assert.That(resync!.InnerException).IsNotNull();
 		await Assert.That(Store.Count).IsEqualTo(4);
 
 		var last = await AppendNodesAsync(tabs.LogA, streamId, 1);
