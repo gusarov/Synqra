@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
     <IsRoslynComponent>true</IsRoslynComponent>
     <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking> <!-- an analyzer: nothing of it reaches a consumer's lib -->
     <EnforceExtendedAnalyzerRules>true</EnforceExtendedAnalyzerRules>
     <OutputItemType>Analyzer</OutputItemType>
     <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
@@ -30,18 +31,32 @@
     <ProjectReference Include="..\Synqra.Utils\Synqra.Utils.csproj" OutputItemType="Analyzer" PrivateAssets="all" GeneratePathProperty="false" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- What the generator loads at compile time besides itself: handed to the compiler in this repo, packed beside it for consumers -->
+    <SynqraGeneratorDependency Include="Synqra.Utils.dll" />
+    <SynqraGeneratorDependency Include="Microsoft.Extensions.Logging.Abstractions.dll" />
+    <SynqraGeneratorDependency Include="Microsoft.Extensions.DependencyInjection.Abstractions.dll" />
+    <SynqraGeneratorDependency Include="System.Threading.AccessControl.dll" />
+  </ItemGroup>
+
   <PropertyGroup>
     <GetTargetPathDependsOn>
       $(GetTargetPathDependsOn);_SbxSG_GetDependencyTargetPaths
     </GetTargetPathDependsOn>
+    <TargetsForTfmSpecificContentInPackage>
+      $(TargetsForTfmSpecificContentInPackage);_SbxSG_PackGeneratorDependencies
+    </TargetsForTfmSpecificContentInPackage>
   </PropertyGroup>
 
   <Target Name="_SbxSG_GetDependencyTargetPaths">
     <ItemGroup>
-      <TargetPathWithTargetPlatformMoniker Include="$(TargetDir)\Synqra.Utils.dll" IncludeRuntimeDependency="true" />
-      <TargetPathWithTargetPlatformMoniker Include="$(TargetDir)\Microsoft.Extensions.Logging.Abstractions.dll" IncludeRuntimeDependency="true" />
-      <TargetPathWithTargetPlatformMoniker Include="$(TargetDir)\Microsoft.Extensions.DependencyInjection.Abstractions.dll" IncludeRuntimeDependency="true" />
-      <TargetPathWithTargetPlatformMoniker Include="$(TargetDir)\System.Threading.AccessControl.dll" IncludeRuntimeDependency="true" />
+      <TargetPathWithTargetPlatformMoniker Include="@(SynqraGeneratorDependency->'$(TargetDir)%(Identity)')" IncludeRuntimeDependency="true" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="_SbxSG_PackGeneratorDependencies">
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="@(SynqraGeneratorDependency->'$(TargetDir)%(Identity)')" PackagePath="analyzers/dotnet/cs" />
     </ItemGroup>
   </Target>
 

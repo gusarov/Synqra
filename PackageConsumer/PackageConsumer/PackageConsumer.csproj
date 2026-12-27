@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- An app that uses Synqra through its packages only (see ../check.sh): a model of its own, written and read back. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <WarningsNotAsErrors>$(WarningsNotAsErrors);NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors> <!-- a new advisory is reported, not a red build with no code change -->
+    <SynqraVersion Condition="'$(SynqraVersion)' == ''">0.2.3-Preview.0</SynqraVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Synqra" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.Model" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.BinarySerializer" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.Projection.InMemory" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.AppendStorage.JsonLines" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.CodeGeneration" Version="$(SynqraVersion)" />
+    <PackageReference Include="Synqra.BinarySerializer.SourceGenerator" Version="$(SynqraVersion)" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.16" />
+  </ItemGroup>
+
+</Project>

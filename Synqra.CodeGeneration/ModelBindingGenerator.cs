@@ -348,6 +348,7 @@ public class ModelBindingGenerator : IIncrementalGenerator
 
 			var body = new StringBuilder();
 			body.AppendLine("#nullable enable");
+			body.AppendLine("#pragma warning disable CS0618 // the generated diagnostics still log through EmergencyLog");
 			HashSet<string> usingsSet = new HashSet<string>();
 			List<string> usingsList = new List<string>();
 			void Add(string usingStatement)

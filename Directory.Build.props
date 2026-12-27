@@ -30,6 +30,20 @@
 		<CommonVersion>0.2.3-Preview.$(BUILD_BUILDNUMBER)</CommonVersion>
 	</PropertyGroup>
 
+	<PropertyGroup>
+		<Authors>xkit</Authors>
+		<Description>Synqra, an event-sourced state management and CQRS framework: $(MSBuildProjectName)</Description>
+		<PackageProjectUrl>https://github.com/gusarov/Synqra</PackageProjectUrl>
+		<RepositoryUrl>https://github.com/gusarov/Synqra</RepositoryUrl>
+		<PublishRepositoryUrl>true</PublishRepositoryUrl>
+		<PackageReadmeFile>readme.md</PackageReadmeFile>
+		<AllowedOutputExtensionsInPackageBuildOutputFolder>$(AllowedOutputExtensionsInPackageBuildOutputFolder);.pdb</AllowedOutputExtensionsInPackageBuildOutputFolder> <!-- a consumer steps into Synqra -->
+	</PropertyGroup>
+
+	<ItemGroup>
+		<None Include="$(MSBuildThisFileDirectory)readme.md" Pack="true" PackagePath="\" Visible="false" />
+	</ItemGroup>
+
 	<Target Name="_Synqra_BlockPackOnV1_0_0" BeforeTargets="Pack">
 		<Error Condition="'$(IsPackable)' != 'false' and '$(Version)' == '1.0.0'" Text="Packing is blocked for Version 1.0.0. Please set IsPackable=false or update the Version to 1.0.1 or higher." />
 	</Target>

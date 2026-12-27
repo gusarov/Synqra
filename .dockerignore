@@ -12,6 +12,10 @@
 # for local docker build outputs
 **/build_output
 
+# the package consumer's local feed and restore folder
+PackageConsumer/feed
+PackageConsumer/packages
+
 #!.git/HEAD
 !.git/config
 #!.git/packed-refs
