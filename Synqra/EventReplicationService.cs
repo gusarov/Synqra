@@ -482,9 +482,9 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		// touches a projection — the projection owner brings its stream up to date via the keeper on
 		// the EventsReceived signal (and on first use through IProjectionProvider.GetAsync).
 		//
-		// A corrupt/undeserializable local record here means this client's local durable log can no
-		// longer be trusted at all — clear it and continue with an empty skip-set and a cold
-		// LastEventIdFromServer, which is a correct and safe "send me everything" signal, not a bug.
+		// A log that cannot be listed (a record that cannot be read, a database that did not open) is never cleared nor stepped
+		// over: it may hold edits the master never got. The run ends here with the failure chained, the log and the saved cursors
+		// as they were; the next start lists it again.
 		try
 		{
 			// The ids alone: a log that indexes them (IndexedDB's tags) is not read at all. Reading and deserializing every
@@ -503,19 +503,11 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				}
 			}
 		}
-		catch (Exception ex)
+		catch (Exception ex) when (ex is not OperationCanceledException)
 		{
-			EmergencyLog.Default.LogWarning(ex, "EventReplicationService: local durable log failed to replay — clearing it and resyncing fresh from the server.");
-			await ClearSavedCursorsAsync();
-			if (!_cts.IsCancellationRequested) // the run ended, perhaps before the cursors were cleared: the next one tries again
-			{
-				lock (_skipSet)
-				{
-					_skipSet.Clear();
-					_skipList.Clear();
-				}
-				await WipeLogAsync();
-			}
+			var failure = new LocalLogCheckException($"EventReplicationService: the local log of stream {StreamKey} could not be listed at start ({ex.GetType().Name}). Nothing was cleared: the log and the saved cursors are kept as they are, and this run has ended.", ex);
+			EmergencyLog.Default.LogError(failure, failure.Message); // logged here too: a browser host starts the run and nobody awaits it
+			throw failure;
 		}
 
 		bool logHoldsEvents;

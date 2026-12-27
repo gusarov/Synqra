@@ -341,9 +341,12 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		await first.Host.StopAsync();
 	}
 
-	/// <summary>A log that cannot be read is wiped at start, but only once the old cursors are cleared; then the run takes the whole stream.</summary>
+	/// <summary>
+	/// A log that cannot be listed at start is never wiped: it may hold edits the master never got. The run ends with the storage's
+	/// own exception chained, the log and the saved cursors as they were; a later start over the log, readable again, goes on from them.
+	/// </summary>
 	[Test]
-	public async Task An_unreadable_log_is_kept_until_the_old_cursors_are_cleared()
+	public async Task A_log_that_cannot_be_listed_ends_the_run_and_keeps_the_log_and_the_cursors()
 	{
 		var streamId = Guid.NewGuid();
 		var nodeMaster = await StartMasterWithItemsAsync(streamId);
@@ -351,24 +354,38 @@ internal class ForceResyncSyncronizationTests : BaseTest
 		var remembered = new RememberingStateStore();
 		var first = await StartClientHoldingStreamAsync(nodeMaster, streamId, log, remembered);
 		var held = log.Count;
+		var cursors = remembered.Saved!;
 		await StopClientAsync(first, log);
 		var wiped = false;
+		log.Clearing = () => wiped = true;
 		log.IdsUnreadable = true;
-		log.Clearing = () =>
+		var saved = false;
+		remembered.Saving = _ =>
 		{
-			wiped = true;
-			log.IdsUnreadable = false;
+			saved = true;
+			return Task.CompletedTask;
 		};
-		remembered.Refuses = true;
-		var before = remembered.Refused;
 
 		var second = await StartClientAsync(nodeMaster, streamId, log, remembered);
+		var run = (EventReplicationService)second.Host.Services.GetRequiredService<IEventReplicationService>();
+		var failure = await Assert.ThrowsAsync<InvalidOperationException>(async () => await run.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(10)));
 
-		await WaitUntilAsync(() => Task.FromResult(remembered.Refused > before + 1), "the save is tried again");
+		await Assert.That(failure!.InnerException).IsTypeOf<InvalidDataException>().Because("the storage's own exception is chained, not retold");
 		await Assert.That(wiped).IsFalse();
-		remembered.Refuses = false;
-		await WaitUntilAsync(() => Task.FromResult(wiped && log.Count == held), "the run takes the whole stream again");
-		await second.Host.StopAsync();
+		await Assert.That(log.Count).IsEqualTo(held);
+		await Assert.That(saved).IsFalse().Because("the saved cursors are not touched");
+		await Assert.That(remembered.Saved!.ServerWatermark).IsEqualTo(cursors.ServerWatermark);
+		await StopClientAsync(second, log);
+		remembered.Saving = null;
+
+		log.IdsUnreadable = false;
+		var third = await StartClientAsync(nodeMaster, streamId, log, remembered);
+		nodeMaster.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "added while the client was down" });
+		var now = await CountAsync(nodeMaster.Events);
+		await WaitUntilAsync(() => Task.FromResult(log.Count == now), "a later start goes on from the kept log and cursors");
+		await Assert.That(now).IsGreaterThan(held);
+		await Assert.That(wiped).IsFalse();
+		await third.Host.StopAsync();
 	}
 
 	/// <summary>While the store refuses to let go of the old cursors, the run takes no event; once it does, the run goes on by itself.</summary>
