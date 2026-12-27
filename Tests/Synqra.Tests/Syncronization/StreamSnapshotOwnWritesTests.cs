@@ -133,7 +133,7 @@ internal partial class StreamSnapshotSyncronizationTests
 	/// </summary>
 	[Test]
 	[Category(KeepsOwnWrites)]
-	public async Task A_resync_in_one_tab_takes_nothing_from_the_other()
+	public async Task A_resync_in_one_tab_stops_the_other_until_it_reloads()
 	{
 		var streamId = Guid.NewGuid();
 		var master = await StartMasterAsync(streamId, mongo: false);
