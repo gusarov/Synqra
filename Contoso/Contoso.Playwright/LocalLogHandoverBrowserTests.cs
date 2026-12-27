@@ -89,6 +89,29 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		Assert.That(await ReadKeysAsync(second), Is.EqualTo(new[] { "new" }));
 	}
 
+	/// <summary>The wipe of a log that cannot be listed asks nobody. The other tab's next write is refused all the same, in its own transaction.</summary>
+	[TestCase(true)]
+	[TestCase(false, Description = "the wiping tab's message never arrives")]
+	public async Task Should_refuse_the_writes_of_a_tab_whose_log_was_wiped_without_asking(bool told)
+	{
+		var (first, second) = await OpenTwoTabsAsync();
+		await second.EvaluateAsync("() => tab.add('mine')");
+		if (!told)
+		{
+			await first.EvaluateAsync("() => { BroadcastChannel.prototype.postMessage = () => { }; }");
+		}
+
+		await first.EvaluateAsync("() => tab.script.clearStore(tab.db, 'blobs', 'log')");
+
+		foreach (var write in new[] { "tab.add('late')", "tab.script.appendAtTail(tab.db, 'blobs', 'log', 'late', new Uint8Array([1]), null, 'tag', null, null)", "tab.script.appendBatchAtTail(tab.db, 'blobs', 'log', ['late'], [new Uint8Array([1])], [null], ['tag'], null, null)", })
+		{
+			Assert.That(await second.EvaluateAsync<string>($"() => {write}.then(() => 'stored', e => e.message)"), Does.Contain("another page cleared this local log"));
+		}
+		await second.WaitForFunctionAsync("() => tab.told.length === 1 && tab.told[0]");
+		await first.EvaluateAsync("() => tab.add('after')");
+		Assert.That(await ReadKeysAsync(first), Is.EqualTo(new[] { "after" }));
+	}
+
 	/// <summary>The app's own page: its storage and replication answer, not a stand-in, and an edit made after the clear is not stored.</summary>
 	[Test]
 	public async Task Should_let_go_of_the_log_in_the_app_and_store_nothing_after_the_clear()

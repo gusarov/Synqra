@@ -26,11 +26,9 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
     test yet: it repeats every facet a node may hold several of (two equal labels), and it brings back a node deleted before it;
   - an edit of the master's entity that is in the log before its only snapshot (one tab resyncs while another writes): the entity
     is not there yet when the edit is folded, so the resynced tab and every reload show the old value. It fails now too.
-- [ ] **A corrupt local log is wiped without asking the other tabs.** Force Resync and a fresh start clear the log only while
-  holding it alone, and a tab that let go writes nothing until it reloads. The wipe at start over a log that cannot be read
-  (`EventReplicationService.ExecuteAsync`) still goes ahead under the other tabs: their next write lands in the emptied log.
-- [ ] **A Force Resync over a log that cannot be read does not say what it drops.** Unsent edits stop a resync, but a record that
-  cannot be deserialized can never be sent, so it is logged and dropped with the log. The person should be told how many and agree.
+- [ ] **A log whose unsent end cannot be read is kept until the app discards it.** Every clear answers `NotSafe` over it, a Force
+  Resync too. An app that wants to offer "discard N unreadable edits" calls `ISharedAppendStorage.ClearAloneAsync` with a safety check
+  of its own; nothing counts them for it yet.
 - [ ] **Server log retention.** Nothing truncates the master's Mongo log. Snapshots make a cold client independent of
   history, so a retention policy (keep N days, or everything after the oldest watermark a client still resumes from) is now
   possible; decide it with the undo/audit needs of the command log.

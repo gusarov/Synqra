@@ -128,9 +128,52 @@ async function tracked(databaseName, objectStoreName, write) {
     try {
         return await write();
     }
+    catch (error) {
+        throw state.stale ? new Error(`${staleMessage} (${error})`) : error;
+    }
     finally {
         state.writes--;
     }
+}
+// Runs a write's requests only while the database is still the one this page's copy belongs to: the reset count is read in the write's
+// own transaction, so a clear by any page, one that asked nobody included, is seen before a record lands after it.
+function ifNotCleared(databaseName, transaction, collection, write) {
+    const request = collection.get(epochKey);
+    request.onsuccess = function () {
+        const state = holds.get(databaseName);
+        const now = request.result?.json ? Number(request.result.json) : 0;
+        if (state && state.epoch !== null && now !== state.epoch) {
+            markCleared(state);
+            transaction.abort();
+        }
+        else {
+            write();
+        }
+    };
+}
+// Another page cleared the database under this page's copy: it writes nothing more, and its storage hears so, once.
+function markCleared(state) {
+    if (!state.stale) {
+        state.stale = true;
+        tellBack(state, true);
+    }
+}
+// Deletes the store's records and tags and moves the reset count, in one transaction; this page goes on with the emptied store.
+async function wipe(state, storeName) {
+    const opened = await initialize(state.databaseName, state.objectStoreName);
+    const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
+    const collection = transaction.objectStore(opened.objectStoreName);
+    ifNotCleared(state.databaseName, transaction, collection, () => {
+        collection.delete(storeRange(storeName));
+        collection.delete(storeRange(`${storeName}${tagSuffix}`)); // its tags too, or a resync could not append the same events again
+        const request = collection.get(epochKey);
+        request.onsuccess = function () {
+            const epoch = (request.result?.json ? Number(request.result.json) : 0) + 1;
+            collection.put({ compoundKey: epochKey, storeName: epochKey, keyText: "", bin: new Uint8Array(0), json: String(epoch) });
+            transaction.addEventListener("complete", () => { state.epoch = epoch; }); // before any later transaction of this page runs
+        };
+    });
+    await completion(transaction);
 }
 async function readEpoch(databaseName, objectStoreName) {
     let opening = openDatabases.get(databaseName);
@@ -175,7 +218,12 @@ function tellBack(state, reset) {
 // is looking at that had input lately or has writes under way, or whose storage declines. Any other lets go, then asks for the
 // lock again: the request queues behind the clearing page's, so this page has it again once that page is done.
 async function answerRelease(state, message) {
-    if (message?.kind === "release-requested" && message.id) {
+    if (message?.kind === "cleared") {
+        if (!state.yielding && !state.away && state.epoch !== null && message.epoch !== undefined && message.epoch > state.epoch) {
+            markCleared(state); // letting go or away, it compares the count on coming back
+        }
+    }
+    else if (message?.kind === "release-requested" && message.id) {
         let busy = false;
         if (state.alone || state.asking) {
             busy = true; // one clear at a time: the page that asked first goes on
@@ -283,24 +331,13 @@ export async function clearAlone(databaseName, objectStoreName, storeName, handl
     const state = hold(databaseName, objectStoreName);
     let cleared = false;
     if (state.alone?.id === handle) {
-        cleared = await clearHeldAlone(state, databaseName, objectStoreName, storeName);
+        await wipe(state, storeName);
+        if (state.alone) {
+            state.alone.cleared = true;
+        }
+        cleared = true;
     }
     return cleared;
-}
-async function clearHeldAlone(state, databaseName, objectStoreName, storeName) {
-    const opened = await initialize(databaseName, objectStoreName);
-    const epoch = (await readEpoch(databaseName, objectStoreName)) + 1;
-    const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
-    const collection = transaction.objectStore(opened.objectStoreName);
-    collection.delete(storeRange(storeName));
-    collection.delete(storeRange(`${storeName}${tagSuffix}`));
-    collection.put({ compoundKey: epochKey, storeName: epochKey, keyText: "", bin: new Uint8Array(0), json: String(epoch) });
-    await completion(transaction);
-    state.epoch = epoch;
-    if (state.alone) {
-        state.alone.cleared = true;
-    }
-    return true;
 }
 // Ends this page's hold alone; it holds the lock shared again, after the pages that queued meanwhile.
 export function releaseAlone(databaseName, handle) {
@@ -481,7 +518,7 @@ async function addBlobUnguarded(databaseName, objectStoreName, storeName, keyTex
     const opened = await initialize(databaseName, objectStoreName);
     const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
     const collection = transaction.objectStore(opened.objectStoreName);
-    collection.add({
+    ifNotCleared(databaseName, transaction, collection, () => collection.add({
         compoundKey: getCompoundKey(storeName, keyText),
         storeName,
         keyText,
@@ -490,7 +527,7 @@ async function addBlobUnguarded(databaseName, objectStoreName, storeName, keyTex
         // separate store/key. Only present when the caller asked for it (see
         // IJsonMirrorBlobStorage/IndexedDbBlobStorageOptions.PopulateDebugJson).
         json: json ?? undefined
-    });
+    }));
     await completion(transaction); // a failed write (a duplicate key) surfaces instead of vanishing
 }
 // The keys of one partition of a store (those whose key text starts with partitionText), or of the whole store.
@@ -523,26 +560,28 @@ async function appendAtTailUnguarded(databaseName, objectStoreName, storeName, k
     const tagStoreName = `${storeName}${tagSuffix}`;
     const tagKey = getCompoundKey(tagStoreName, uniqueTag);
     let outcome = "appended";
-    const tagRequest = collection.getKey(tagKey);
-    tagRequest.onsuccess = function () {
-        if (tagRequest.result !== undefined) {
-            outcome = "duplicate";
-        }
-        else {
-            const tailRequest = collection.openKeyCursor(tailRange(storeName, partitionText), "prev");
-            tailRequest.onsuccess = function () {
-                const cursor = tailRequest.result;
-                const tail = cursor ? String(cursor.primaryKey).substring(storeName.length + separator.length) : null;
-                if (tail !== (expectedTail ?? null)) {
-                    outcome = "tailMoved";
-                }
-                else {
-                    collection.add({ compoundKey: getCompoundKey(storeName, keyText), storeName, keyText, bin: blob, json: json ?? undefined });
-                    collection.add({ compoundKey: tagKey, storeName: tagStoreName, keyText: uniqueTag, bin: new Uint8Array(0), json: keyText });
-                }
-            };
-        }
-    };
+    ifNotCleared(databaseName, transaction, collection, () => {
+        const tagRequest = collection.getKey(tagKey);
+        tagRequest.onsuccess = function () {
+            if (tagRequest.result !== undefined) {
+                outcome = "duplicate";
+            }
+            else {
+                const tailRequest = collection.openKeyCursor(tailRange(storeName, partitionText), "prev");
+                tailRequest.onsuccess = function () {
+                    const cursor = tailRequest.result;
+                    const tail = cursor ? String(cursor.primaryKey).substring(storeName.length + separator.length) : null;
+                    if (tail !== (expectedTail ?? null)) {
+                        outcome = "tailMoved";
+                    }
+                    else {
+                        collection.add({ compoundKey: getCompoundKey(storeName, keyText), storeName, keyText, bin: blob, json: json ?? undefined });
+                        collection.add({ compoundKey: tagKey, storeName: tagStoreName, keyText: uniqueTag, bin: new Uint8Array(0), json: keyText });
+                    }
+                };
+            }
+        };
+    });
     await completion(transaction);
     if (outcome === "appended") {
         peerChannel(databaseName, storeName)?.postMessage(keyText); // committed: the other tabs find it in the store
@@ -560,29 +599,31 @@ async function appendBatchAtTailUnguarded(databaseName, objectStoreName, storeNa
     const tagStoreName = `${storeName}${tagSuffix}`;
     const outcomes = keyTexts.map(() => "appended");
     let tailMoved = false;
-    const tailRequest = collection.openKeyCursor(tailRange(storeName, partitionText), "prev");
-    tailRequest.onsuccess = function () {
-        const cursor = tailRequest.result;
-        const tail = cursor ? String(cursor.primaryKey).substring(storeName.length + separator.length) : null;
-        if (tail !== (expectedTail ?? null)) {
-            tailMoved = true;
-        }
-        else {
-            keyTexts.forEach((keyText, i) => {
-                const tagKey = getCompoundKey(tagStoreName, uniqueTags[i]);
-                const tagRequest = collection.getKey(tagKey);
-                tagRequest.onsuccess = function () {
-                    if (tagRequest.result !== undefined) {
-                        outcomes[i] = "duplicate";
-                    }
-                    else {
-                        collection.add({ compoundKey: getCompoundKey(storeName, keyText), storeName, keyText, bin: blobs[i], json: jsons[i] ?? undefined });
-                        collection.add({ compoundKey: tagKey, storeName: tagStoreName, keyText: uniqueTags[i], bin: new Uint8Array(0), json: keyText });
-                    }
-                };
-            });
-        }
-    };
+    ifNotCleared(databaseName, transaction, collection, () => {
+        const tailRequest = collection.openKeyCursor(tailRange(storeName, partitionText), "prev");
+        tailRequest.onsuccess = function () {
+            const cursor = tailRequest.result;
+            const tail = cursor ? String(cursor.primaryKey).substring(storeName.length + separator.length) : null;
+            if (tail !== (expectedTail ?? null)) {
+                tailMoved = true;
+            }
+            else {
+                keyTexts.forEach((keyText, i) => {
+                    const tagKey = getCompoundKey(tagStoreName, uniqueTags[i]);
+                    const tagRequest = collection.getKey(tagKey);
+                    tagRequest.onsuccess = function () {
+                        if (tagRequest.result !== undefined) {
+                            outcomes[i] = "duplicate";
+                        }
+                        else {
+                            collection.add({ compoundKey: getCompoundKey(storeName, keyText), storeName, keyText, bin: blobs[i], json: jsons[i] ?? undefined });
+                            collection.add({ compoundKey: tagKey, storeName: tagStoreName, keyText: uniqueTags[i], bin: new Uint8Array(0), json: keyText });
+                        }
+                    };
+                });
+            }
+        };
+    });
     await completion(transaction);
     const appended = !tailMoved && outcomes.some(x => x === "appended");
     if (appended) {
@@ -722,7 +763,7 @@ async function deleteByKeyUnguarded(databaseName, objectStoreName, storeName, ke
     const opened = await initialize(databaseName, objectStoreName);
     const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
     const collection = transaction.objectStore(opened.objectStoreName);
-    collection.delete(getCompoundKey(storeName, keyText));
+    ifNotCleared(databaseName, transaction, collection, () => collection.delete(getCompoundKey(storeName, keyText)));
     await completion(transaction);
 }
 // Every write waits for this page's hold of the lock and is refused once another page cleared the database (see writable).
@@ -743,13 +784,10 @@ export function clearStore(databaseName, objectStoreName, storeName) {
 }
 // Used by resync recovery — wipes every record for this storeName only, not the whole
 // database (one per-stream database can hold records for more than one storeName, see
-// getCompoundKey), by deleting this storeName's key range and its tags.
+// getCompoundKey), by deleting this storeName's key range and its tags. It asks no other page, but they write nothing after it.
 async function clearStoreUnguarded(databaseName, objectStoreName, storeName) {
-    const opened = await initialize(databaseName, objectStoreName);
-    const transaction = opened.db.transaction(opened.objectStoreName, "readwrite");
-    const collection = transaction.objectStore(opened.objectStoreName);
-    collection.delete(storeRange(storeName));
-    collection.delete(storeRange(`${storeName}${tagSuffix}`)); // its tags too, or a resync could not append the same events again
-    await completion(transaction);
+    const state = hold(databaseName, objectStoreName);
+    await wipe(state, storeName);
+    state.channel?.postMessage({ kind: "cleared", epoch: state.epoch });
 }
 //# sourceMappingURL=indexedDbJsInterop.js.map
