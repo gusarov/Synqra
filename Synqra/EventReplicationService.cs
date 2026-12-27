@@ -208,14 +208,40 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			shared.PeerAppended += RelayPeerAppend;
 		}
+		if (storage is ISharedAppendStorage sharedLog)
+		{
+			sharedLog.YieldRequested += YieldAsync;
+		}
+		_cts.Token.Register(() => _refilled.TrySetResult(false)); // the run ended: no snapshot comes
 	}
+
+	/// <summary>
+	/// This page let go of the local log for another page's clear, and its run has ended: it stores and sends nothing more. True: the
+	/// log was cleared, and this page's copy refuses writes. False: it was kept. Either way the page reloads when convenient.
+	/// </summary>
+	public event Action<bool>? LocalLogReleased;
+
+	// A start-fresh that cleared holds the log alone until this run stores the snapshot (true), or cannot (false).
+	readonly TaskCompletionSource<bool> _refilled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+	/// <summary>How long other pages have to let go of the local log before a clear gives up.</summary>
+	internal TimeSpan ReleaseWait { get; set; } = TimeSpan.FromSeconds(1.5);
+
+	/// <summary>How long a start-fresh holds the log alone waiting for the snapshot.</summary>
+	internal TimeSpan RefillWait { get; set; } = TimeSpan.FromSeconds(10);
 
 	/// <summary>
 	/// Another writer of the local log (a second tab of the browser) appended to it: the owner folds it in, as it does what the
 	/// master sent. Nothing else tells this tab. Its send loop may offer that event before the master pushes it (the push then
 	/// arrives known), and when this tab's copy is the one the master stores, the master pushes it to every socket but this one.
 	/// </summary>
-	void RelayPeerAppend() => EventsReceived?.Invoke();
+	void RelayPeerAppend()
+	{
+		if (!_ended) // ended: the log may be a new one by now, and nothing of it folds onto what this page holds
+		{
+			EventsReceived?.Invoke();
+		}
+	}
 
 	/// <summary>The stream this connection serves; the persisted state is keyed by it.</summary>
 	Guid StreamKey => _config.StreamId ?? _config.InitialSubscribeStreamId ?? default;
@@ -893,6 +919,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				_snapshotRefused = true; // the second connection lost mid-snapshot: this run replays; a user's reconnect is no such pattern
 			}
 			CloseAttempt(cut);
+			_refilled.TrySetResult(false); // the connection ended before a snapshot
 			failures = connectedAt.Elapsed > TimeSpan.FromSeconds(30) ? 0 : failures + 1; // a connection that held a while was not the problem
 			if (!_cts.IsCancellationRequested && !_halted)
 			{
@@ -1159,6 +1186,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		if (!_ended)
 		{
 			await _storage.AppendAsync(snapshot);
+			_refilled.TrySetResult(true); // the cleared log's first record: the other pages may have it again
 		}
 		if (end.Watermark.CompareBigEndian(_eventReplicationState.ServerWatermark) > 0)
 		{
@@ -1184,6 +1212,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				_reconnectAtOnce = false; // a ReconnectNow is answered: a later disconnect waits its pause as usual
 			}
 			_isCaughtUp = true;
+			_refilled.TrySetResult(false); // caught up, no snapshot came
 			EmergencyLog.Default.Stage($"replication: caught up after {ConnectionFrames} frames");
 			StatusChanged?.Invoke();
 		}
@@ -1277,6 +1306,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				var timedOut = ex is OperationCanceledException && _cutBy is null && cut.IsCancellationRequested;
 				socket.Dispose();
 				CloseAttempt(cut);
+				_refilled.TrySetResult(false); // offline: no snapshot soon
 				var failure = timedOut ? $"no answer within {_config.ConnectTimeout.TotalSeconds:F0} s" : ex.Message;
 				EmergencyLog.Default.Log(_cutBy is null ? LogLevel.Warning : LogLevel.Information, ex, $"EventReplicationService: connect attempt {attempt} failed{CutNote}: {failure}");
 				await PauseAsync(CalculateBackoff(attempt));
@@ -1598,60 +1628,133 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 
 	/// <inheritdoc />
 	/// <remarks>
-	/// The saved cursors go before the log: over a log that was wiped, or filled again since, they skip what it no longer holds, while a
-	/// full log without cursors costs a resend. No cursor is saved between the two steps, nor after them: the run ends (WI 487).
-	/// Until the log is wiped the run goes on as before, so a refused try leaves a page that syncs, and the next try starts over.
+	/// <see cref="TryClearLocalStorageAsync"/>, waiting 1.5 s for the other pages: an outcome other than cleared throws. Over a log no
+	/// other page shares the saved cursors go before the log: over a log that was wiped, or filled again since, they skip what it no
+	/// longer holds, while a full log without cursors costs a resend. No cursor is saved between the two steps, nor after them: the
+	/// run ends (WI 487). Until the log is wiped the run goes on as before, so a refused try leaves a page that syncs.
 	/// </remarks>
 	public async Task ClearLocalStorageAsync()
 	{
-		await _saves.WaitAsync();
+		var outcome = await TryClearLocalStorageAsync(ReleaseWait);
+		if (outcome == ClearOutcome.Busy)
+		{
+			throw new InvalidOperationException("The local log was not wiped: another page holds it and is in use. Try again once it is idle there, or close it.");
+		}
+		else if (outcome == ClearOutcome.NotSafe)
+		{
+			throw new InvalidOperationException($"The local log was not wiped: the server has not answered {CountEditsAwaitingAnswer()} events written here since the resync was first asked for.");
+		}
+	}
+
+	/// <summary>
+	/// Force Resync: the local log is wiped once every other page over it let go within <paramref name="wait"/> (each then reloads), and
+	/// no edit made here since the first try awaits the master's answer. Cleared, this run has ended; the page reloads and takes the
+	/// master's snapshot. Busy or not safe, the run goes on as before. A run that ended already answers how it ended.
+	/// </summary>
+	public async Task<ClearOutcome> TryClearLocalStorageAsync(TimeSpan wait, CancellationToken cancellationToken = default)
+	{
+		ClearOutcome outcome;
+		await _saves.WaitAsync(cancellationToken);
 		try
 		{
-			if (!_ended) // done already: what the log holds since is the user's own
+			if (_ended)
+			{
+				outcome = _wiped ? ClearOutcome.Cleared : ClearOutcome.Busy; // wiped here already, or let go for another page's clear
+			}
+			else
 			{
 				_resyncAsked = true;
-				ThrowIfEditsAwaitAnswer();
-				if (_stateStore is not null)
-				{
-					await _stateStore.SaveAsync(StreamKey, new EventReplicationState { MyNodeId = _eventReplicationState.MyNodeId }, CancellationToken.None);
-				}
-				ThrowIfEditsAwaitAnswer(); // made during the save
-				await WipeLogAsync();
-				_ended = true;
-				_cts.Cancel();
-				Wake();
+				outcome = _storage is ISharedAppendStorage shared
+					? await shared.ClearAloneAsync(new ClearRequest(wait, IsSafeToWipeAsync, EndAfterWipeAsync), cancellationToken)
+					: await WipeAloneAsync(cancellationToken);
 			}
 		}
 		finally
 		{
 			_saves.Release();
 		}
+		return outcome;
+	}
+
+	// This run wiped the log (Force Resync), as opposed to letting go for another page's clear.
+	volatile bool _wiped;
+
+	/// <summary>Under <see cref="_saves"/>, holding the log alone: the saved cursors go first, then the log, unless an edit awaits an answer.</summary>
+	async Task<bool> IsSafeToWipeAsync(CancellationToken cancellationToken)
+	{
+		var safe = CountEditsAwaitingAnswer() == 0;
+		if (safe)
+		{
+			await SaveFreshStateAsync(_eventReplicationState.MyNodeId, cancellationToken);
+			safe = CountEditsAwaitingAnswer() == 0; // made during the save
+		}
+		return safe;
+	}
+
+	/// <summary>Right after the wipe, still holding the log alone: the run ends before anything it receives lands in the emptied log.</summary>
+	async Task<bool> EndAfterWipeAsync(CancellationToken cancellationToken)
+	{
+		_wiped = true;
+		_ended = true;
+		_cts.Cancel();
+		Wake();
+		await SaveFreshStateAsync(_eventReplicationState.MyNodeId, cancellationToken);
+		return false; // no snapshot is stored now: the page reloads and takes it
+	}
+
+	/// <summary>Only the node id is kept. Saved before a clear and again after it: a clear that takes the log's metadata takes the first.</summary>
+	async Task SaveFreshStateAsync(Guid nodeId, CancellationToken cancellationToken)
+	{
+		if (_stateStore is not null)
+		{
+			await _stateStore.SaveAsync(StreamKey, new EventReplicationState { MyNodeId = nodeId }, cancellationToken);
+		}
+	}
+
+	/// <summary>A log no other page shares: wiped as before, the saved cursors first.</summary>
+	async Task<ClearOutcome> WipeAloneAsync(CancellationToken cancellationToken)
+	{
+		var outcome = ClearOutcome.NotSafe;
+		if (await IsSafeToWipeAsync(cancellationToken))
+		{
+			await WipeLogAsync();
+			outcome = ClearOutcome.Cleared;
+			await EndAfterWipeAsync(cancellationToken);
+		}
+		return outcome;
 	}
 
 	/// <summary>
 	/// Before the run starts, and before anything reads the log: a local log holding more than <see cref="EventReplicationConfig.StartFreshAfter"/>
-	/// events is cleared when the master has acknowledged everything in it and no other page holds it open, so this load takes the
-	/// master's snapshot instead of replaying the log. Anything else keeps the log, and the load replays it as before. True when cleared.
+	/// events is cleared when the master has acknowledged everything in it and every other page over it let go, so this load takes the
+	/// master's snapshot instead of replaying the log. It then holds the log alone until this run stores the snapshot (at most 10 s),
+	/// so another page's write never comes before it. Anything else keeps the log, and the load replays it as before. True when cleared.
 	/// </summary>
 	public async Task<bool> StartFreshIfLongAsync(CancellationToken cancellationToken = default)
 	{
 		var cleared = false;
-		if (_config.StartFreshAfter > 0 && StreamKey != default && _storage is IEventIdIndex index and IClearableAppendStorage clearable and ISharedAppendStorage shared)
+		if (_config.StartFreshAfter > 0 && StreamKey != default && _storage is IEventIdIndex index and ISharedAppendStorage shared)
 		{
 			var held = await index.EnumerateEventIdsAsync(cancellationToken).Take(_config.StartFreshAfter + 1).CountAsync(cancellationToken); // past the limit, the rest need not be counted
 			if (held > _config.StartFreshAfter)
 			{
 				var saved = _stateStore is null ? null : await _stateStore.LoadAsync(StreamKey, cancellationToken);
-				var kept = await FindWhyKeptAsync(saved, shared, cancellationToken);
+				var kept = await FindWhyKeptAsync(saved, cancellationToken); // asked before the other pages are: none lets go for nothing
 				if (kept is null)
 				{
-					// Saved on both sides of the clear: a storage whose clear takes its metadata loses the first, and a stop at any
-					// point leaves the new log's cursors or none, never the old log's.
-					var fresh = new EventReplicationState { MyNodeId = saved!.MyNodeId };
-					await _stateStore!.SaveAsync(StreamKey, fresh, cancellationToken);
-					await clearable.ClearAllAsync(cancellationToken);
-					await _stateStore.SaveAsync(StreamKey, fresh, cancellationToken);
-					cleared = true;
+					var nodeId = saved!.MyNodeId; // the run has not loaded it yet
+					var emptied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+					var clearing = shared.ClearAloneAsync(new ClearRequest(ReleaseWait, ct => IsSafeToStartFreshAsync(nodeId, ct), ct => RefillFreshAsync(nodeId, emptied, ct)), cancellationToken);
+					await Task.WhenAny(clearing, emptied.Task);
+					cleared = emptied.Task.IsCompleted;
+					if (cleared)
+					{
+						_ = ObserveRefillAsync(clearing); // the hold alone ends with the snapshot
+					}
+					else
+					{
+						kept = await clearing == ClearOutcome.NotSafe ? "kept, an event came after the last one the master acknowledged" : "kept, another page is using it";
+					}
 				}
 				EmergencyLog.Default.Stage($"replication: the local log holds over {_config.StartFreshAfter} events: {kept ?? "cleared, this load takes the master's snapshot"}");
 			}
@@ -1659,8 +1762,51 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		return cleared;
 	}
 
+	/// <summary>Holding the log alone: the check again, as the other pages may have moved it; safe, only the node id is kept.</summary>
+	async Task<bool> IsSafeToStartFreshAsync(Guid nodeId, CancellationToken cancellationToken)
+	{
+		var saved = _stateStore is null ? null : await _stateStore.LoadAsync(StreamKey, cancellationToken);
+		var safe = await FindWhyKeptAsync(saved, cancellationToken) is null;
+		if (safe)
+		{
+			await SaveFreshStateAsync(nodeId, cancellationToken);
+		}
+		return safe;
+	}
+
+	/// <summary>After the clear, still holding the log alone: true once this run stored the snapshot, false when it cannot or after 10 s.</summary>
+	async Task<bool> RefillFreshAsync(Guid nodeId, TaskCompletionSource emptied, CancellationToken cancellationToken)
+	{
+		await SaveFreshStateAsync(nodeId, cancellationToken); // the clear took the first one where the state lives beside the log
+		emptied.TrySetResult();
+		bool refilled;
+		try
+		{
+			refilled = await _refilled.Task.WaitAsync(RefillWait, cancellationToken);
+		}
+		catch (TimeoutException ex)
+		{
+			// Tolerable: the other pages have the log again, and what they write comes before the snapshot, which costs a replay.
+			EmergencyLog.Default.LogWarning(ex, $"EventReplicationService: no snapshot of stream {StreamKey} within {RefillWait.TotalSeconds:F0} s of the fresh start; the other pages have the log again.");
+			refilled = false;
+		}
+		return refilled;
+	}
+
+	async Task ObserveRefillAsync(Task<ClearOutcome> clearing)
+	{
+		try
+		{
+			await clearing;
+		}
+		catch (Exception ex) // logged here: nothing else awaits the hold alone once the log was cleared
+		{
+			EmergencyLog.Default.LogError(ex, $"EventReplicationService: the fresh start of stream {StreamKey} failed after the clear; the other pages have the log again.");
+		}
+	}
+
 	/// <summary>Why a long log must stay: what clearing it could lose. Null when nothing.</summary>
-	async Task<string?> FindWhyKeptAsync(EventReplicationState? saved, ISharedAppendStorage shared, CancellationToken cancellationToken)
+	async Task<string?> FindWhyKeptAsync(EventReplicationState? saved, CancellationToken cancellationToken)
 	{
 		string? kept = null;
 		if (saved is null || saved.LastSequenceFromMe == default)
@@ -1671,24 +1817,68 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			kept = "kept, it holds events after the last one the master acknowledged";
 		}
-		else if (await shared.IsOpenElsewhereAsync(cancellationToken))
-		{
-			kept = "kept, another page holds it open";
-		}
 		return kept;
 	}
 
-	/// <summary>Edits made since the first try of a Force Resync are only here until the master answers: the try fails, and a later one wipes.</summary>
-	void ThrowIfEditsAwaitAnswer()
+	/// <summary>
+	/// Another page asks to clear the log. Declined while an edit of this page awaits the master, or sits in the log unsent; otherwise
+	/// this run ends, as for a Force Resync, so nothing it saves or stores lands in a log another page cleared, and the page hears
+	/// once it has the log again.
+	/// </summary>
+	async Task YieldAsync(YieldRequest request)
 	{
-		int waiting;
+		if (!_ended)
+		{
+			if (!request.WasReset.IsCompleted && await HoldsUnsentEditsAsync()) // answered already: cleared while this page was frozen, too late to decline
+			{
+				request.Decline();
+			}
+			else
+			{
+				await _saves.WaitAsync();
+				try
+				{
+					_ended = true;
+					_cts.Cancel();
+					Wake();
+				}
+				finally
+				{
+					_saves.Release();
+				}
+				_ = TellReleasedAsync(request.WasReset);
+			}
+		}
+	}
+
+	async Task<bool> HoldsUnsentEditsAsync()
+	{
+		bool awaiting;
 		lock (_skipSet)
 		{
-			waiting = _editsSinceResync.Count(id => !_answered.Contains(id) && !_heldByMaster.Contains(id)); // sent back, it holds it
+			awaiting = _awaitingVerdict.Count > 0;
 		}
-		if (waiting > 0)
+		return awaiting || await _storage.ReadStreamAsync(StreamKey, _eventReplicationState.LastSequenceFromMe).AnyAsync(); // past the cursor: not sent, or not walked yet
+	}
+
+	async Task TellReleasedAsync(Task<bool> wasReset)
+	{
+		try
 		{
-			throw new InvalidOperationException($"The local log was not wiped: the server has not answered {waiting} events written here since the resync was first asked for.");
+			LocalLogReleased?.Invoke(await wasReset);
+		}
+		catch (Exception ex) // a listener's, or the page's script's: nothing else awaits it
+		{
+			EmergencyLog.Default.LogError(ex, $"EventReplicationService: this page let go of the local log of stream {StreamKey}, and telling it so failed.");
+		}
+	}
+
+	/// <summary>Own edits since the first try of a Force Resync the master has not answered: they are only here, so no try wipes while one is.</summary>
+	int CountEditsAwaitingAnswer()
+	{
+		lock (_skipSet)
+		{
+			return _editsSinceResync.Count(id => !_answered.Contains(id) && !_heldByMaster.Contains(id)); // sent back, it holds it
 		}
 	}
 

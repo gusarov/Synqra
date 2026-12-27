@@ -186,17 +186,130 @@ public class SharedBrowserLogTests : TestsStateManagement
 	}
 
 	[Test]
-	public async Task Should_keep_a_long_log_another_tab_holds_open()
+	public async Task Should_start_fresh_once_an_idle_tab_let_go_and_refuse_what_it_writes_after()
 	{
 		var streamId = Guid.NewGuid();
-		var log = OpenLog(Store.OpenTab());
-		Store.OpenTab();
-		var last = await AppendNodesAsync(log, streamId, 3);
-		var remembered = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, });
-		using var replication = CreateReplication(log, streamId, remembered, startFreshAfter: 2);
+		var tabs = await OpenTwoTabsAsync(streamId);
+		tabs.A.RefillWait = TimeSpan.FromMilliseconds(300); // no master here: the refill gives up, and the hold alone ends
+		var released = CatchRelease(tabs.B);
 
-		await Assert.That(await replication.StartFreshIfLongAsync()).IsFalse();
-		await Assert.That(await log.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(3);
+		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsTrue();
+		var write = tabs.LogB.AppendAsync(NodeAdded(streamId, Guid.CreateVersion7(), Guid.NewGuid())); // made while A holds the log alone
+		await Task.Delay(50);
+		await Assert.That(write.IsCompleted).IsFalse().Because("B's write waits until A is done");
+
+		await Assert.That(await released.Task.WaitAsync(TimeSpan.FromSeconds(5))).IsTrue();
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await write); // B's copy and its schema records are the old log's
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(0).Because("nothing of B landed in the new log");
+		await AppendNodesAsync(tabs.LogA, streamId, 1);
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(1);
+	}
+
+	[Test]
+	public async Task Should_never_save_the_old_cursor_of_a_tab_that_let_go()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		tabs.A.RefillWait = TimeSpan.FromMilliseconds(50);
+		var released = CatchRelease(tabs.B);
+
+		await tabs.A.StartFreshIfLongAsync();
+		await released.Task.WaitAsync(TimeSpan.FromSeconds(5));
+		await Assert.That(await tabs.B.TryClearLocalStorageAsync(TimeSpan.Zero)).IsEqualTo(ClearOutcome.Busy).Because("B's run ended when it let go; it wipes nothing");
+		await Assert.That(tabs.StateB.Saves).IsEqualTo(0);
+	}
+
+	[Test]
+	public async Task Should_keep_a_long_log_while_another_tab_is_in_use()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		tabs.TabB.InUse = true;
+		var released = CatchRelease(tabs.B);
+
+		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
+
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(3);
+		await AppendNodesAsync(tabs.LogB, streamId, 1); // B goes on as before
+		await Assert.That(released.Task.IsCompleted).IsFalse();
+	}
+
+	[Test]
+	public async Task Should_keep_a_long_log_another_tab_declines_over_its_unsent_edit()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId, unsentInB: true);
+		var released = CatchRelease(tabs.B);
+
+		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
+
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(3);
+		await AppendNodesAsync(tabs.LogB, streamId, 1);
+		await Assert.That(released.Task.IsCompleted).IsFalse().Because("B kept the log: its run goes on");
+	}
+
+	[Test]
+	public async Task Should_ask_no_other_tab_while_this_one_holds_an_unsent_edit()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		await AppendNodesAsync(tabs.LogA, streamId, 1); // after the last one the master acknowledged
+		var asked = 0;
+		tabs.TabB.YieldRequested += request =>
+		{
+			asked++;
+			return Task.CompletedTask;
+		};
+
+		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(asked).IsEqualTo(0);
+	}
+
+	[Test]
+	public async Task Should_give_up_on_a_tab_that_does_not_answer()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		tabs.TabB.Hung = true;
+		tabs.A.ReleaseWait = TimeSpan.FromMilliseconds(100);
+
+		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(3);
+	}
+
+	[Test]
+	public async Task Should_let_the_other_tab_go_on_when_its_third_tab_kept_the_log()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		var third = Store.OpenTab();
+		third.InUse = true;
+		var released = CatchRelease(tabs.B);
+
+		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
+
+		await Assert.That(await released.Task.WaitAsync(TimeSpan.FromSeconds(5))).IsFalse().Because("B let go for nothing: its run ended, its log was kept");
+		await AppendNodesAsync(tabs.LogB, streamId, 1);
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4);
+	}
+
+	[Test]
+	public async Task Should_force_a_resync_once_the_other_tab_let_go_and_refuse_while_it_is_in_use()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		tabs.TabB.InUse = true;
+
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await tabs.A.ClearLocalStorageAsync());
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(3).Because("refused, nothing was wiped");
+
+		tabs.TabB.InUse = false;
+		var released = CatchRelease(tabs.B);
+		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Cleared);
+
+		await Assert.That(await released.Task.WaitAsync(TimeSpan.FromSeconds(5))).IsTrue();
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(0);
+		await Assert.That(tabs.StateA.Saved!.LastSequenceFromMe).IsEqualTo(default(Guid));
 	}
 
 	[Test]
@@ -228,10 +341,40 @@ public class SharedBrowserLogTests : TestsStateManagement
 	IEventLog OpenLog(SharedTailStore.Tab tab)
 		=> new ClientEventLog(new BlobEventStorage(tab, ServiceProvider.GetRequiredService<ISbxSerializerFactory>()), new EventSequencer(Options.Create(new EventSequencerOptions())));
 
-	EventReplicationService CreateReplication(IEventLog log, Guid streamId, IEventReplicationStateStore remembered, int startFreshAfter)
+	/// <summary>
+	/// Two tabs of a browser over one store, each with its log and its replication (not run: there is no master here), over a long log
+	/// the master acknowledged whole; with <paramref name="unsentInB"/>, B's own cursor is behind an edit of it.
+	/// </summary>
+	async Task<TwoTabs> OpenTwoTabsAsync(Guid streamId, bool unsentInB = false)
+	{
+		var tabA = Store.OpenTab();
+		var tabB = Store.OpenTab();
+		var logA = OpenLog(tabA);
+		var logB = OpenLog(tabB);
+		var first = await AppendNodesAsync(logA, streamId, 2);
+		var last = await AppendNodesAsync(logA, streamId, 1);
+		var stateA = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, ServerWatermark = Guid.CreateVersion7(), });
+		var stateB = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, });
+		var cursorB = new EventReplicationState { LastSequenceFromMe = unsentInB ? first.SequenceId : last.SequenceId, };
+		var a = CreateReplication(logA, streamId, stateA, startFreshAfter: 2);
+		var b = CreateReplication(logB, streamId, stateB, startFreshAfter: 0, cursorB);
+		return new TwoTabs(tabB, logA, logB, a, b, stateA, stateB);
+	}
+
+	sealed record TwoTabs(SharedTailStore.Tab TabB, IEventLog LogA, IEventLog LogB, EventReplicationService A, EventReplicationService B, RememberedState StateA, RememberedState StateB);
+
+	/// <summary>Completes with what the tab is told once it has the log again.</summary>
+	TaskCompletionSource<bool> CatchRelease(EventReplicationService replication)
+	{
+		var released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		replication.LocalLogReleased += reset => released.TrySetResult(reset);
+		return released;
+	}
+
+	EventReplicationService CreateReplication(IEventLog log, Guid streamId, IEventReplicationStateStore remembered, int startFreshAfter, EventReplicationState? current = null)
 	{
 		var config = new EventReplicationConfig { StreamId = streamId, StartFreshAfter = startFreshAfter, };
-		return new EventReplicationService(Options.Create(config), log, new EventReplicationState(), new SbxNetworkSerializationService(ServiceProvider.GetRequiredService<ISbxSerializerFactory>()), config: config, stateStore: remembered);
+		return new EventReplicationService(Options.Create(config), log, current ?? new EventReplicationState(), new SbxNetworkSerializationService(ServiceProvider.GetRequiredService<ISbxSerializerFactory>()), config: config, stateStore: remembered);
 	}
 
 	/// <summary>Appends that many new nodes; the last one, stamped.</summary>
@@ -250,11 +393,14 @@ public class SharedBrowserLogTests : TestsStateManagement
 	{
 		public EventReplicationState? Saved { get; private set; } = remembered;
 
+		public int Saves { get; private set; }
+
 		public Task<EventReplicationState?> LoadAsync(Guid streamId, CancellationToken cancellationToken = default) => Task.FromResult(Saved);
 
 		public Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
 		{
 			Saved = state;
+			Saves++;
 			return Task.CompletedTask;
 		}
 	}
@@ -295,14 +441,6 @@ public class SharedBrowserLogTests : TestsStateManagement
 			return tab;
 		}
 
-		int CountOtherTabs(Tab tab)
-		{
-			lock (_tabs)
-			{
-				return _tabs.Count(x => x != tab);
-			}
-		}
-
 		void TellOthers(Tab writer)
 		{
 			Tab[] others;
@@ -321,12 +459,77 @@ public class SharedBrowserLogTests : TestsStateManagement
 		{
 			public event Action? PeerAppended;
 
-			public Task<bool> IsOpenElsewhereAsync(CancellationToken cancellationToken = default) => Task.FromResult(store.CountOtherTabs(this) > 0);
+			public event Func<YieldRequest, Task>? YieldRequested;
+
+			/// <summary>The person is working in this tab: it answers busy and keeps the store, its storage not asked.</summary>
+			public bool InUse { get; set; }
+
+			/// <summary>Neither frozen nor answering: a request to let go waits for it in vain.</summary>
+			public bool Hung { get; set; }
+
+			// Let go for another tab's clear: completes once this tab has the store again, true when it was cleared.
+			TaskCompletionSource<bool>? _back;
+
+			// Cleared under this tab's copy: every write is refused, as the page's script refuses it.
+			volatile bool _stale;
+
+			public Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default) => store.ClearAloneAsync(this, request, cancellationToken);
+
+			/// <summary>Another tab asks to clear the store: true when this one lets go.</summary>
+			public async Task<bool> AnswerReleaseAsync()
+			{
+				if (Hung)
+				{
+					await Task.Delay(Timeout.Infinite);
+				}
+				var letGo = !InUse;
+				if (letGo)
+				{
+					var back = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+					var request = new YieldRequest(back.Task);
+					foreach (var handler in YieldRequested?.GetInvocationList().Cast<Func<YieldRequest, Task>>() ?? [])
+					{
+						await handler(request);
+					}
+					letGo = !request.IsDeclined;
+					if (letGo)
+					{
+						_back = back;
+					}
+				}
+				return letGo;
+			}
+
+			/// <summary>This tab has the store again; cleared meanwhile, it refuses every write from now on.</summary>
+			public void ComeBack(bool reset)
+			{
+				var back = Interlocked.Exchange(ref _back, null);
+				if (back is not null)
+				{
+					_stale = reset;
+					back.TrySetResult(reset);
+				}
+			}
+
+			/// <summary>A write waits while this tab let go, and is refused once the store was cleared under it.</summary>
+			async Task WaitWritableAsync()
+			{
+				var back = _back;
+				if (back is not null)
+				{
+					await back.Task;
+				}
+				if (_stale)
+				{
+					throw new InvalidOperationException("Another tab cleared this local log; this tab writes nothing more.");
+				}
+			}
 
 			public void HearPeerAppend() => PeerAppended?.Invoke();
 
 			public async ValueTask<TailAppendResult> AppendAtTailAsync((Guid Stream, Guid Sequence) key, ReadOnlyMemory<byte> blob, string? json, string uniqueTag, (Guid Stream, Guid Sequence) expectedTail, CancellationToken cancellationToken = default)
 			{
+				await WaitWritableAsync();
 				var outcome = await store.AppendAtTailAsync(key, blob, json, uniqueTag, expectedTail, cancellationToken);
 				if (outcome == TailAppendResult.Appended)
 				{
@@ -343,13 +546,25 @@ public class SharedBrowserLogTests : TestsStateManagement
 
 			public ValueTask<byte[]> ReadBlobAsync((Guid Stream, Guid Sequence) key, CancellationToken cancellationToken = default) => store.ReadBlobAsync(key, cancellationToken);
 
-			public ValueTask WriteBlobAsync((Guid Stream, Guid Sequence) key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default) => store.WriteBlobAsync(key, blob, cancellationToken);
+			public async ValueTask WriteBlobAsync((Guid Stream, Guid Sequence) key, ReadOnlyMemory<byte> blob, CancellationToken cancellationToken = default)
+			{
+				await WaitWritableAsync();
+				await store.WriteBlobAsync(key, blob, cancellationToken);
+			}
 
-			public ValueTask DeleteBlobAsync((Guid Stream, Guid Sequence) key, CancellationToken cancellationToken = default) => store.DeleteBlobAsync(key, cancellationToken);
+			public async ValueTask DeleteBlobAsync((Guid Stream, Guid Sequence) key, CancellationToken cancellationToken = default)
+			{
+				await WaitWritableAsync();
+				await store.DeleteBlobAsync(key, cancellationToken);
+			}
 
 			public void RememberMetadataPath((Guid Stream, Guid Sequence) key, string path) => store.RememberMetadataPath(key, path);
 
-			public Task ClearAllAsync(CancellationToken cancellationToken = default) => store.ClearAllAsync();
+			public async Task ClearAllAsync(CancellationToken cancellationToken = default)
+			{
+				await WaitWritableAsync();
+				await store.ClearAllAsync();
+			}
 
 			public void Dispose()
 			{
@@ -400,13 +615,75 @@ public class SharedBrowserLogTests : TestsStateManagement
 		/// <summary>Runs once, before the next listing of keys is taken: another writer's write in between.</summary>
 		public Func<Task>? BeforeNextList { get; set; }
 
-		/// <summary>
-		/// A Force Resync's wipe: every event record and tag goes, for every tab. IndexedDB's clearStore takes the schema records too, and
-		/// what another open tab writes next then cannot be read back (TODO.md): kept here, so a test of the fold does not depend on it.
-		/// </summary>
 		/// <summary>Whether <see cref="ClearAllAsync"/> takes the metadata records too, as IndexedDB's clearStore does.</summary>
 		public bool ClearTakesMetadata { get; init; }
 
+		/// <summary>
+		/// The clear of IndexedDB's hold alone: every other tab is asked to let go, and the clear runs only once all did within the wait.
+		/// They have the store again once the refill is done or the clear given up, cleared ones refusing every write.
+		/// </summary>
+		public async Task<ClearOutcome> ClearAloneAsync(Tab asker, ClearRequest request, CancellationToken cancellationToken)
+		{
+			Tab[] others;
+			lock (_tabs)
+			{
+				others = [.. _tabs.Where(x => x != asker)];
+			}
+			var answers = others.Select(x => (Tab: x, Answer: x.AnswerReleaseAsync())).ToArray();
+			var outcome = ClearOutcome.Busy;
+			var reset = false;
+			try
+			{
+				if (await AllLetGoAsync([.. answers.Select(x => x.Answer)], request.Wait))
+				{
+					if (!await request.IsSafe(cancellationToken))
+					{
+						outcome = ClearOutcome.NotSafe;
+					}
+					else
+					{
+						await ClearAllAsync();
+						reset = true;
+						outcome = ClearOutcome.Cleared;
+						await request.Refill(cancellationToken);
+					}
+				}
+			}
+			finally
+			{
+				foreach (var (tab, answer) in answers)
+				{
+					_ = answer.ContinueWith(_ => tab.ComeBack(reset), TaskScheduler.Default); // one that lets go after the clear gave up is back at once
+				}
+			}
+			return outcome;
+		}
+
+		/// <summary>False at the first tab that keeps the store, or once the wait is over.</summary>
+		async Task<bool> AllLetGoAsync(List<Task<bool>> answers, TimeSpan wait)
+		{
+			var letGo = true;
+			using var timeout = new CancellationTokenSource(wait);
+			try
+			{
+				while (letGo && answers.Count > 0)
+				{
+					var answered = await Task.WhenAny(answers).WaitAsync(timeout.Token);
+					answers.Remove(answered);
+					letGo = await answered;
+				}
+			}
+			catch (OperationCanceledException) when (timeout.IsCancellationRequested) // a tab that never answers: the clear gives up, as the page's script does
+			{
+				letGo = false;
+			}
+			return letGo;
+		}
+
+		/// <summary>
+		/// A Force Resync's wipe: every event record and tag goes, for every tab. IndexedDB's clearStore takes the schema records too, and
+		/// what another open tab writes next then cannot be read back (TODO.md): kept here unless <see cref="ClearTakesMetadata"/>.
+		/// </summary>
 		public Task ClearAllAsync()
 		{
 			lock (_blobs)
