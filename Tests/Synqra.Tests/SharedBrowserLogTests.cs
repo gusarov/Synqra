@@ -7,6 +7,7 @@ using Synqra.AppendStorage;
 using Synqra.AppendStorage.BlobStorage;
 using Synqra.BinarySerializer;
 using Synqra.BlobStorage;
+using Synqra.BlobStorage.IndexedDb;
 using Synqra.Projection.InMemory;
 using Synqra.Tests.TestHelpers;
 using TUnit.Assertions.Extensions;
@@ -238,6 +239,35 @@ public class SharedBrowserLogTests : TestsStateManagement
 		tabs.TabB.Close();
 		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.NotSafe);
 		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4);
+	}
+
+	/// <summary>
+	/// The database does not open at the run's start, and would open at the next try. The run ends with the failure chained; it does
+	/// not take the open that failed for a damaged log and clear the store over the database that opens after all.
+	/// </summary>
+	[Test]
+	public async Task Should_clear_nothing_when_the_database_did_not_open_at_start()
+	{
+		var script = new RecordingScript { FailuresLeft = 1, };
+		await using var blobs = new IndexedDbBlobStorage<(Guid Stream, Guid Sequence)>(
+			  new IndexedDbJsInterop(new ScriptRuntime(script))
+			, "log"
+			, key => $"{key.Stream:N}{key.Sequence:N}"
+			, text => (Guid.ParseExact(text[..32], "N"), Guid.ParseExact(text[32..], "N"))
+			, new IndexedDbBlobStorageOptions()
+			, null
+			);
+		var log = new ClientEventLog(new BlobEventStorage(blobs, ServiceProvider.GetRequiredService<ISbxSerializerFactory>()), new EventSequencer(Options.Create(new EventSequencerOptions())));
+		var remembered = new RememberedState(new EventReplicationState { ServerWatermark = Guid.CreateVersion7(), LastEventIdFromMe = Guid.CreateVersion7(), });
+		using var replication = CreateReplication(log, new EventReplicationConfig { StreamId = Guid.NewGuid(), Endpoint = "ws://127.0.0.1:1/", }, remembered);
+
+		await replication.StartAsync(CancellationToken.None);
+		var failure = await Assert.ThrowsAsync<InvalidOperationException>(async () => await replication.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(10)));
+
+		await Assert.That(failure!.InnerException).IsNotNull();
+		await Assert.That(script.Calls).DoesNotContain("clearStore");
+		await Assert.That(script.Calls).DoesNotContain("clearAlone");
+		await Assert.That(remembered.Saves).IsEqualTo(0).Because("the saved cursors are kept as they were");
 	}
 
 	/// <summary>A record that cannot be read is never cleared nor stepped over: the clear throws with the storage's own exception inside, and the log stays.</summary>
