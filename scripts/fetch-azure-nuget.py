@@ -3,6 +3,7 @@
 import argparse
 import io
 import json
+import os
 import re
 import tarfile
 import time
@@ -17,12 +18,27 @@ DEFINITION = 103
 REPOSITORY = "gusarov/Synqra"
 BRANCH = "refs/heads/main"
 LIMIT = 128 * 1024 * 1024
+ACCESS_TOKEN = None
+
+
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep the ADO bearer token on approved Azure DevOps origins only."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if urllib.parse.urlsplit(req.full_url).netloc != urllib.parse.urlsplit(newurl).netloc:
+            if new is not None:
+                new.remove_header("Authorization")
+        return new
 
 
 def request(url, limit=LIMIT, accept="application/json"):
-    with urllib.request.urlopen(
-        urllib.request.Request(url, headers={"Accept": accept, "User-Agent": "Synqra-nuget-publisher"}), timeout=60
-    ) as response:
+    headers = {"Accept": accept, "User-Agent": "Synqra-nuget-publisher"}
+    if ACCESS_TOKEN:
+        if not valid_download_url(url):
+            raise ValueError("Refusing to send Azure token to an unexpected host")
+        headers["Authorization"] = f"Bearer {ACCESS_TOKEN}"
+    opener = urllib.request.build_opener(SafeRedirect())
+    with opener.open(urllib.request.Request(url, headers=headers), timeout=60) as response:
         data = response.read(limit + 1)
     if len(data) > limit:
         raise ValueError("Response exceeds size limit")
@@ -142,14 +158,19 @@ def extract_packages(artifact, output):
 
 
 def main():
+    global ACCESS_TOKEN
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sha", required=True, help="Expected 40-character main commit SHA")
     parser.add_argument("--build-id", type=int, help="Optional exact Azure run ID (same commit)")
     parser.add_argument("--wait-seconds", type=int, default=1200)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--allow-unauthenticated-test", action="store_true", help="Local test only; never use for CI")
     args = parser.parse_args()
     if not re.fullmatch("[0-9a-fA-F]{40}", args.sha) or args.wait_seconds < 0:
         parser.error("Invalid SHA or wait duration")
+    ACCESS_TOKEN = os.environ.get("ADO_ACCESS_TOKEN")
+    if not ACCESS_TOKEN and not args.allow_unauthenticated_test:
+        parser.error("ADO_ACCESS_TOKEN is required; no anonymous production fallback")
     build = find_build(args.sha, args.build_id, args.wait_seconds)
     print(f"Using successful Azure build {build['id']} ({build['buildNumber']})")
     extract_packages(read_artifact(build), args.output)
