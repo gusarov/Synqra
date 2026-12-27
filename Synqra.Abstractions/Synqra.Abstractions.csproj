@@ -6,4 +6,9 @@
     <Version>$(CommonVersion)</Version>
   </PropertyGroup>
 
+  <ItemGroup><!-- ClearRequest.EndsHolder -->
+    <InternalsVisibleTo Include="Synqra" />
+    <InternalsVisibleTo Include="Synqra.Projection.CommonStoreSupport" />
+  </ItemGroup>
+
 </Project>

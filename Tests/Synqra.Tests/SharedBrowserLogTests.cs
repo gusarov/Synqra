@@ -350,6 +350,94 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(events[0] is StreamSnapshotEvent).IsTrue();
 	}
 
+	/// <summary>Made while the other tab answers, an edit is not in the log for the check to see; wiped around, it would come first in the new log.</summary>
+	[Test]
+	public async Task Should_not_force_a_resync_around_an_edit_that_waits_for_it()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		Task? edit = null;
+		tabs.TabB.YieldRequested += async _ =>
+		{
+			edit = AppendNodesAsync(tabs.LogA, streamId, 1);
+			await Task.Delay(100);
+		};
+
+		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1.5))).IsEqualTo(ClearOutcome.NotSafe);
+		await edit!;
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4).Because("the edit lands behind what was there");
+	}
+
+	[Test]
+	public async Task Should_refuse_an_edit_made_after_a_force_resync_found_the_log_safe()
+	{
+		var streamId = Guid.NewGuid();
+		var log = OpenLog(Store.OpenTab());
+		var last = await AppendNodesAsync(log, streamId, 1);
+		Task? edit = null;
+		var state = new SavingState(() => edit ??= Store.Count == 0 ? AppendNodesAsync(log, streamId, 1) : null); // while the state is saved after the wipe
+		using var replication = CreateReplication(log, new EventReplicationConfig { StreamId = streamId, }, state, new EventReplicationState { LastSequenceFromMe = last.SequenceId, });
+
+		await Assert.That(await replication.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Cleared);
+
+		await Assert.That(edit is not null).IsTrue();
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await edit!);
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await AppendNodesAsync(log, streamId, 1)); // until the page reloads
+		await Assert.That(Store.Count).IsEqualTo(0);
+	}
+
+	sealed class SavingState(Action saving) : IEventReplicationStateStore
+	{
+		public Task<EventReplicationState?> LoadAsync(Guid streamId, CancellationToken cancellationToken = default) => Task.FromResult<EventReplicationState?>(null);
+
+		public Task SaveAsync(Guid streamId, EventReplicationState state, CancellationToken cancellationToken = default)
+		{
+			saving();
+			return Task.CompletedTask;
+		}
+	}
+
+	/// <summary>However a clear ends, the edits it held go on; one that never ends lets them fail, so nobody waits for ever.</summary>
+	[Test]
+	[Arguments("the refill throws")]
+	[Arguments("the check throws")]
+	[Arguments("the refill hangs")]
+	[Arguments("the storage hangs")]
+	public async Task Should_let_no_edit_wait_for_ever(string how)
+	{
+		var streamId = Guid.NewGuid();
+		var tab = Store.OpenTab();
+		var log = OpenLog(tab);
+		await AppendNodesAsync(log, streamId, 1);
+		((EventLog)log).HoldLimit = TimeSpan.FromMilliseconds(300);
+		var never = new TaskCompletionSource<bool>();
+		var clearing = ((ISharedAppendStorage)log).ClearAloneAsync(new ClearRequest(TimeSpan.FromMilliseconds(100),
+			_ => how == "the check throws" ? throw new IOException("down") : how == "the storage hangs" ? never.Task : Task.FromResult(true),
+			async ct => how == "the refill throws" ? throw new IOException("down") : await never.Task.WaitAsync(ct)));
+
+		var edit = AppendNodesAsync(log, streamId, 1);
+
+		if (how == "the storage hangs") // its clear may still come, so the edit is not let in: it fails
+		{
+			await Assert.ThrowsAsync<TimeoutException>(async () => await edit.WaitAsync(TimeSpan.FromSeconds(30)));
+			never.SetResult(false);
+			await Assert.That(await clearing).IsEqualTo(ClearOutcome.NotSafe);
+			await AppendNodesAsync(log, streamId, 1);
+		}
+		else
+		{
+			await edit.WaitAsync(TimeSpan.FromSeconds(30));
+			if (how == "the refill hangs")
+			{
+				await Assert.That(await clearing).IsEqualTo(ClearOutcome.Cleared);
+			}
+			else
+			{
+				await Assert.ThrowsAsync<IOException>(async () => await clearing);
+			}
+		}
+	}
+
 	[Test]
 	public async Task Should_tell_a_tab_asked_twice_before_it_was_back()
 	{

@@ -140,6 +140,230 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		Assert.That(await ClearAsync(first), Is.True);
 	}
 
+	/// <summary>One tab let go, a third keeps the database, the clear is given up: the first writes on, though the third stays open and idle.</summary>
+	[Test]
+	public async Task Should_let_a_tab_write_on_when_a_third_one_kept_the_database()
+	{
+		var (first, second) = await OpenTwoTabsAsync();
+		var third = await first.Context.NewPageAsync();
+		await third.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+		await LoadScriptAsync(third);
+		await third.EvaluateAsync("() => { tab.declines = true; tab.answerDelay = 200; }"); // after the second let go
+
+		Assert.That(await ClearAsync(first), Is.False);
+
+		await second.EvaluateAsync("() => tab.add('two')").WaitAsync(TimeSpan.FromSeconds(5));
+		await first.EvaluateAsync("() => tab.add('one')").WaitAsync(TimeSpan.FromSeconds(5));
+		Assert.That(await second.EvaluateAsync<bool[]>("() => tab.told"), Is.EqualTo(new[] { false }));
+		Assert.That(await ReadKeysAsync(first), Is.EqualTo(new[] { "old", "one", "two" }));
+	}
+
+	/// <summary>A tab still opening while another clears, frozen and back before it had the lock: it opens once the other is done.</summary>
+	[TestCase("document", "freeze", "resume")]
+	[TestCase("window", "pagehide", "pageshow")]
+	public async Task Should_open_after_a_freeze_while_another_tab_clears(string target, string away, string back)
+	{
+		var (first, _) = await OpenTwoTabsAsync();
+		var handle = await first.EvaluateAsync<string>("() => tab.script.acquireAlone(tab.db, 'blobs', 3000)");
+		var third = await first.Context.NewPageAsync();
+		await third.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+		var opening = LoadScriptAsync(third);
+		await Task.Delay(300);
+		await third.EvaluateAsync($"() => {{ for (const kind of ['{away}', '{back}']) {{ {target}.dispatchEvent(Object.assign(new Event(kind), {{ persisted: true }})); }} }}");
+		await first.EvaluateAsync("handle => tab.script.releaseAlone(tab.db, handle)", handle);
+
+		await opening.WaitAsync(TimeSpan.FromSeconds(8));
+		await third.EvaluateAsync("() => tab.add('third')").WaitAsync(TimeSpan.FromSeconds(8));
+		Assert.That(await ReadKeysAsync(first), Is.EqualTo(new[] { "old", "third" }));
+	}
+
+	/// <summary>The app switches streams while a write waits: the write fails, and the page lives on.</summary>
+	[Test]
+	public async Task Should_fail_a_waiting_write_when_the_database_is_closed()
+	{
+		var (first, second) = await OpenTwoTabsAsync();
+		var handle = await first.EvaluateAsync<string>("() => tab.script.acquireAlone(tab.db, 'blobs', 3000)");
+		await second.EvaluateAsync("() => { window.late = tab.add('late').then(() => 'stored', e => e.message); }");
+
+		await second.EvaluateAsync("() => tab.script.closeDatabase(tab.db)").WaitAsync(TimeSpan.FromSeconds(8));
+
+		Assert.That(await second.EvaluateAsync<string>("() => window.late").WaitAsync(TimeSpan.FromSeconds(8)), Does.Contain("not stored"));
+		await first.EvaluateAsync("handle => tab.script.releaseAlone(tab.db, handle)", handle);
+		Assert.That(await ReadKeysAsync(first), Is.EqualTo(new[] { "old" }));
+		await second.EvaluateAsync("() => tab.add('again')").WaitAsync(TimeSpan.FromSeconds(8)); // used again, it opens again
+	}
+
+	[Test]
+	public async Task Should_hold_no_lock_of_a_database_closed_while_its_storage_answered()
+	{
+		var (first, second) = await OpenTwoTabsAsync();
+		await second.EvaluateAsync("() => { tab.answerDelay = 300; }");
+		var clearing = ClearAsync(first);
+		await Task.Delay(100);
+		await second.EvaluateAsync("() => tab.script.closeDatabase(tab.db)");
+		await clearing;
+		await Task.Delay(500);
+
+		Assert.That(await CountLocksAsync(first), Is.EqualTo(1), "only the first tab's");
+		Assert.That(await ClearAsync(first), Is.True);
+	}
+
+	/// <summary>
+	/// Three tabs open, write, freeze, resume, ask, clear, refill and close at random moments. Whatever the order: every write ends, each
+	/// open tab holds one lock, and what a tab was told is stored is in the log, or was there for a clear's own check to see.
+	/// The app's part is played as Synqra plays it: a tab's own edits wait while it clears, and a tab told its copy is gone reloads.
+	/// </summary>
+	[Test]
+	public async Task Should_lose_hang_and_leak_nothing_whatever_three_tabs_do([Range(1, 8)] int seed)
+	{
+		const int rounds = 12;
+		var random = new Random(seed);
+		var context = await NewContext();
+		var pages = new List<IPage>();
+		for (var i = 0; i < 3; i++)
+		{
+			var page = await context.NewPageAsync();
+			await page.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+			await LoadScriptAsync(page);
+			await page.EvaluateAsync(RandomTabScript, i);
+			pages.Add(page);
+		}
+		var stored = new HashSet<string>();
+		var refused = new HashSet<string>();
+		var seen = new HashSet<string>();
+		var clears = 0;
+		var history = new List<string>();
+		string Tell(string what) => $"seed {seed}: {what}{Environment.NewLine}{string.Join(Environment.NewLine, history)}";
+
+		for (var round = 0; round < rounds; round++)
+		{
+			var steps = pages.Select(_ => Enumerable.Range(0, random.Next(3, 8)).Select(_ => PickStep(random)).ToArray()).ToArray();
+			history.Add($"round {round}: {string.Join(" | ", steps.Select(x => string.Join(" ", x)))}");
+			var playing = Task.WhenAll(pages.Select((page, i) => page.EvaluateAsync<TabRound>("steps => tab.play(steps)", steps[i])));
+			Assert.That(await Task.WhenAny(playing, Task.Delay(20_000)), Is.SameAs(playing), Tell("a page does not answer"));
+			var results = await playing;
+			foreach (var result in results)
+			{
+				Assert.That(result.Hangs, Is.Empty, Tell("a write or a clear never ended"));
+				stored.UnionWith(result.Stored);
+				refused.UnionWith(result.Refused);
+				seen.UnionWith(result.Seen);
+				clears += result.Clears;
+			}
+			var locks = await pages[0].EvaluateAsync<string>("() => tab.locks()");
+			Assert.That(locks, Is.EqualTo("3 shared"), Tell("a lock leaked, or one is missing"));
+			var log = (await ReadKeysAsync(pages[0])).ToHashSet();
+			Assert.That(stored.Where(key => !log.Contains(key) && !seen.Contains(key)), Is.Empty, Tell("told it is stored, and no clear saw it"));
+			Assert.That(log.Where(refused.Contains), Is.Empty, Tell("told it is not stored, and it is"));
+			for (var i = 0; i < pages.Count; i++)
+			{
+				if (results[i].Stale)
+				{
+					await pages[i].ReloadAsync();
+					await LoadScriptAsync(pages[i]);
+					await pages[i].EvaluateAsync(RandomTabScript, i);
+				}
+			}
+		}
+		TestContext.Out.WriteLine($"seed {seed}: {stored.Count} writes stored, {refused.Count} refused, {clears} clears");
+		Assert.That(stored, Is.Not.Empty);
+		Assert.That(clears, Is.GreaterThan(0), Tell("nothing was ever cleared: the test would prove little"));
+	}
+
+	string PickStep(Random random)
+	{
+		var pick = random.Next(100);
+		return pick < 40 ? "write" : pick < 52 ? "freeze" : pick < 64 ? "resume" : pick < 82 ? "clear" : pick < 90 ? "close" : $"wait{random.Next(5, 60)}";
+	}
+
+	sealed class TabRound
+	{
+		public string[] Stored { get; set; } = [];
+
+		public string[] Refused { get; set; } = [];
+
+		public string[] Seen { get; set; } = [];
+
+		public string[] Hangs { get; set; } = [];
+
+		public int Clears { get; set; }
+
+		public bool Stale { get; set; }
+	}
+
+	const string RandomTabScript =
+		"""
+		index => {
+			let clearing = null; // as the event log does: this tab's own edits wait while it clears, and those under way end before its check
+			const page = Math.random().toString(36).slice(2, 8);
+			let count = 0;
+			const bounded = (promise, ms) => Promise.race([promise, new Promise(done => setTimeout(() => done('hangs'), ms))]);
+			const pause = ms => new Promise(done => setTimeout(done, ms));
+			tab.locks = async () => {
+				let state = await navigator.locks.query();
+				for (let i = 0; i < 60 && (state.pending.length > 0 || state.held.length !== 3); i++) {
+					await pause(50);
+					state = await navigator.locks.query();
+				}
+				return state.held.length + ' ' + [...new Set(state.held.map(x => x.mode))].join() + (state.pending.length > 0 ? `, ${state.pending.length} waiting` : '');
+			};
+			tab.play = async steps => {
+				const result = { stored: [], refused: [], seen: [], hangs: [], clears: 0, stale: false };
+				const writes = new Set(), ends = [];
+				const write = async () => {
+					const key = `t${index}-${page}-${count++}`;
+					while (clearing) { await clearing; }
+					const writing = tab.add(key).then(() => result.stored.push(key), () => result.refused.push(key));
+					writes.add(writing);
+					await writing;
+					writes.delete(writing);
+				};
+				const clear = async () => {
+					if (!clearing) {
+						let done;
+						clearing = new Promise(end => done = end);
+						let handle = null;
+						try {
+							handle = await tab.script.acquireAlone(tab.db, 'blobs', 250);
+							if (handle !== null) {
+								await Promise.all(writes);
+								const seen = Array.from(await tab.script.getKeys(tab.db, 'blobs', 'log', null, false, 10000));
+								if (await tab.script.clearAlone(tab.db, 'blobs', 'log', handle)) {
+									result.clears++;
+									result.seen.push(...seen);
+									await pause(Math.random() * 30); // the refill
+								}
+							}
+						} catch (error) {
+							result.refused.push('clear: ' + error.message); // closed under it, or its own copy was the old one
+						} finally {
+							if (handle !== null) { tab.script.releaseAlone(tab.db, handle); }
+							clearing = null;
+							done();
+						}
+					}
+				};
+				for (const step of steps) {
+					if (step === 'write') { ends.push([step, write()]); }
+					else if (step === 'clear') { ends.push([step, clear()]); }
+					else if (step === 'freeze' || step === 'resume') { document.dispatchEvent(new Event(step)); }
+					else if (step === 'close') { ends.push([step, tab.script.closeDatabase(tab.db)]); }
+					else { await pause(+step.slice(4)); }
+					await pause(Math.random() * 8);
+				}
+				document.dispatchEvent(new Event('resume'));
+				ends.push(['open', tab.listen()]);
+				for (const [step, end] of ends) {
+					if (await bounded(end.then(() => 'ended', () => 'failed'), 9000) === 'hangs') { result.hangs.push(step); }
+				}
+				if (await bounded(tab.add(`t${index}-${page}-last${count++}`).then(() => 'ended', e => e.message.includes('Reload') ? 'stale' : 'failed'), 9000) === 'hangs') { result.hangs.push('last write'); }
+				else { result.stored.push(...Array.from(await tab.script.getKeys(tab.db, 'blobs', 'log', null, false, 10000)).filter(key => key.startsWith(`t${index}-${page}-last${count - 1}`))); }
+				result.stale = tab.told.includes(true);
+				return result;
+			};
+		}
+		""";
+
 	async Task<bool> ClearAsync(IPage page)
 		=> await page.EvaluateAsync<bool>("async () => { const handle = await tab.script.acquireAlone(tab.db, 'blobs', 1500); const cleared = handle !== null && await tab.script.clearAlone(tab.db, 'blobs', 'log', handle); if (handle !== null) { tab.script.releaseAlone(tab.db, handle); } return cleared; }");
 
@@ -234,7 +458,7 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 				const script = await import('/_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js');
 				const tab = window.tab = { script, db: 'handover', declines: false, answerDelay: 0, asked: 0, told: [] };
 				tab.add = key => script.addBlob(tab.db, 'blobs', 'log', key, new Uint8Array([1]), null);
-				script.listenForYieldRequests(tab.db, 'blobs', {
+				const listener = {
 					invokeMethodAsync: async (method, argument) => {
 						if (method === 'CompleteYield') {
 							tab.told.push(argument);
@@ -244,8 +468,12 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 						}
 						return tab.declines;
 					},
-				});
-				await script.initialize(tab.db, 'blobs');
+				};
+				tab.listen = async () => { // what opening the storage does
+					script.listenForYieldRequests(tab.db, 'blobs', listener);
+					await script.initialize(tab.db, 'blobs');
+				};
+				await tab.listen();
 			}
 			""");
 

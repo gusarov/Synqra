@@ -7,4 +7,11 @@ namespace Synqra;
 /// Run after the clear, still holding it alone: true once what the empty storage needs first is stored. The other holders have it
 /// again when it returns, throws or is cancelled, or when this holder's process ends.
 /// </param>
-public sealed record ClearRequest(TimeSpan Wait, Func<CancellationToken, Task<bool>> IsSafe, Func<CancellationToken, Task<bool>> Refill);
+public sealed record ClearRequest(TimeSpan Wait, Func<CancellationToken, Task<bool>> IsSafe, Func<CancellationToken, Task<bool>> Refill)
+{
+	/// <summary>
+	/// Whether this holder is done with the storage once it is cleared (a Force Resync: the page reloads). Its own writes are then refused
+	/// after the clear, and one that waits before it stops it. Otherwise they wait for the refill and land after it.
+	/// </summary>
+	internal bool EndsHolder { get; init; }
+}

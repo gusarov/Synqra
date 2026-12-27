@@ -29,6 +29,9 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
 - [ ] **A log whose unsent end cannot be read is kept until the app discards it.** Every clear answers `NotSafe` over it, a Force
   Resync too. An app that wants to offer "discard N unreadable edits" calls `ISharedAppendStorage.ClearAloneAsync` with a safety check
   of its own; nothing counts them for it yet.
+- [ ] **A Force Resync over a store of several streams may be refused for nothing.** Another stream's events past its saved position
+  count as unsent, though they may have come from the master: this connection does not know what the other stream's run received.
+  Only a store not pinned to one stream holds several.
 - [ ] **Server log retention.** Nothing truncates the master's Mongo log. Snapshots make a cold client independent of
   history, so a retention policy (keep N days, or everything after the oldest watermark a client still resumes from) is now
   possible; decide it with the undo/audit needs of the command log.
