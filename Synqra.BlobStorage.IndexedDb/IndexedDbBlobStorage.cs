@@ -468,22 +468,19 @@ internal class IndexedDbBlobStorage<TKey> :
 	{
 		_peerAppendListener.Dispose();
 		_sharedListener.Dispose();
-		if (_opening is null)
+		var opening = _opening; // never used: no database was ever opened, so there is nothing to close
+		if (opening is not null)
 		{
-			// Never used → no database was ever opened, so there is nothing to close.
-			return;
+			try
+			{
+				await opening;
+			}
+			catch (Exception ex)
+			{
+				// Tolerable: its caller heard of the failure. The open is not tried again here; what the script holds of it is let go below.
+				EmergencyLog.Default.LogWarning(ex, $"indexeddb {_storeName}: closed after an open that failed.");
+			}
+			await _indexedDbInterop.CloseDatabaseAsync(_databaseName);
 		}
-
-		try
-		{
-			await Opened;
-		}
-		catch
-		{
-			// A database that never finished opening has no connection to close.
-			return;
-		}
-
-		await _indexedDbInterop.CloseDatabaseAsync(_databaseName);
 	}
 }
