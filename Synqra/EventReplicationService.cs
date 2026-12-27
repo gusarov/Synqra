@@ -1642,7 +1642,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		}
 		else if (outcome == ClearOutcome.NotSafe)
 		{
-			throw new InvalidOperationException($"The local log was not wiped: the server has not answered {CountEditsAwaitingAnswer()} events written here since the resync was first asked for.");
+			throw new InvalidOperationException("The local log was not wiped: it holds edits the server has not answered yet, made in this page or in another one. It is kept until the server does.");
 		}
 	}
 
@@ -1679,16 +1679,43 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	// This run wiped the log (Force Resync), as opposed to letting go for another page's clear.
 	volatile bool _wiped;
 
-	/// <summary>Under <see cref="_saves"/>, holding the log alone: the saved cursors go first, then the log, unless an edit awaits an answer.</summary>
+	/// <summary>
+	/// Under <see cref="_saves"/>, holding the log alone: the saved cursors go first, then the log, unless an edit made here since the
+	/// first try awaits an answer, or the log holds one the master may not have, any page's.
+	/// </summary>
 	async Task<bool> IsSafeToWipeAsync(CancellationToken cancellationToken)
 	{
-		var safe = CountEditsAwaitingAnswer() == 0;
+		var safe = CountEditsAwaitingAnswer() == 0 && !await HoldsUnansweredEventsAsync(cancellationToken);
 		if (safe)
 		{
 			await SaveFreshStateAsync(_eventReplicationState.MyNodeId, cancellationToken);
 			safe = CountEditsAwaitingAnswer() == 0; // made during the save
 		}
 		return safe;
+	}
+
+	/// <summary>Whether the log holds an event past the acknowledged one that the master neither sent nor answered in this run.</summary>
+	async Task<bool> HoldsUnansweredEventsAsync(CancellationToken cancellationToken)
+	{
+		var unanswered = false;
+		try
+		{
+			await using var events = _storage.ReadStreamAsync(StreamKey, _eventReplicationState.LastSequenceFromMe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+			while (!unanswered && await events.MoveNextAsync())
+			{
+				var ev = events.Current;
+				lock (_skipSet)
+				{
+					unanswered = ev is not StreamSnapshotEvent && !_heldByMaster.Contains(ev.EventId) && !_answered.Contains(ev.EventId);
+				}
+			}
+		}
+		catch (SbxDeserializationException ex)
+		{
+			// Tolerable: what cannot be read can never be sent, and a Force Resync is the way out of such a log. Any other failure stops it.
+			EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} holds a record this build cannot read; it does not hold a resync up.");
+		}
+		return unanswered;
 	}
 
 	/// <summary>Right after the wipe, still holding the log alone: the run ends before anything it receives lands in the emptied log.</summary>
@@ -1813,9 +1840,20 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			kept = "kept, no record of where the master's acknowledgements reach in it";
 		}
-		else if (await _storage.ReadStreamAsync(StreamKey, saved.LastSequenceFromMe, cancellationToken).AnyAsync(cancellationToken))
+		else
 		{
-			kept = "kept, it holds events after the last one the master acknowledged";
+			try
+			{
+				if (await _storage.ReadStreamAsync(StreamKey, saved.LastSequenceFromMe, cancellationToken).AnyAsync(cancellationToken))
+				{
+					kept = "kept, it holds events after the last one the master acknowledged";
+				}
+			}
+			catch (SbxDeserializationException ex)
+			{
+				EmergencyLog.Default.LogError(ex, $"EventReplicationService: the local log of stream {StreamKey} holds a record this build cannot read after the last one the master acknowledged.");
+				kept = "kept, it holds an event this build cannot read after the last one the master acknowledged";
+			}
 		}
 		return kept;
 	}
@@ -1858,7 +1896,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			awaiting = _awaitingVerdict.Count > 0;
 		}
-		return awaiting || await _storage.ReadStreamAsync(StreamKey, _eventReplicationState.LastSequenceFromMe).AnyAsync(); // past the cursor: not sent, or not walked yet
+		return awaiting || await HoldsUnansweredEventsAsync(CancellationToken.None);
 	}
 
 	async Task TellReleasedAsync(Task<bool> wasReset)

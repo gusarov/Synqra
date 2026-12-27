@@ -206,6 +206,88 @@ public class SharedBrowserLogTests : TestsStateManagement
 	}
 
 	[Test]
+	public async Task Should_refuse_every_write_of_a_tab_whose_log_was_cleared()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		tabs.A.RefillWait = TimeSpan.FromMilliseconds(300);
+		var released = CatchRelease(tabs.B);
+		var cursors = new MetadataReplicationStateStore(new BlobEventStorage(tabs.TabB, ServiceProvider.GetRequiredService<ISbxSerializerFactory>()));
+
+		await tabs.A.StartFreshIfLongAsync();
+		var waiting = cursors.SaveAsync(streamId, new EventReplicationState { ServerWatermark = Guid.CreateVersion7(), }); // made while A holds the log alone
+		await released.Task.WaitAsync(TimeSpan.FromSeconds(5));
+		var stored = Store.Count + Store.SchemaRecords;
+
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await waiting);
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await cursors.SaveAsync(streamId, new EventReplicationState()));
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await AppendNodesAsync(tabs.LogB, streamId, 1));
+		await Assert.That(Store.Count + Store.SchemaRecords).IsEqualTo(stored).Because("nothing was written");
+	}
+
+	/// <summary>The edit is in the log all tabs share, so whichever tab clears finds it, though the tab that made it is closed or frozen.</summary>
+	[Test]
+	public async Task Should_not_clear_an_edit_another_tab_stored_and_never_sent()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		await AppendNodesAsync(OpenLog(Store.OpenTab()), streamId, 1); // no replication over it: nobody declines
+
+		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Busy).Because("B sees the unsent edit too and keeps the log");
+		tabs.TabB.Close();
+		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.NotSafe);
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4);
+	}
+
+	/// <summary>What cannot be read can never be sent: the person's Force Resync is the way out, and a fresh start nobody asked for is not.</summary>
+	[Test]
+	public async Task Should_clear_a_log_it_cannot_read_only_when_a_resync_is_asked_for()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		var tail = await Store.ReadTailAsync(streamId);
+		await tabs.TabB.AppendAtTailAsync((streamId, Guid.CreateVersion7()), new byte[] { 2, 255, 255, 255, }, null, "damaged", tail);
+
+		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(Store.Count).IsEqualTo(4);
+		await Assert.That(await tabs.A.TryClearLocalStorageAsync(TimeSpan.FromSeconds(1))).IsEqualTo(ClearOutcome.Cleared);
+		await Assert.That(Store.Count).IsEqualTo(0);
+	}
+
+	[Test]
+	public async Task Should_keep_a_long_log_when_an_edit_lands_as_the_other_tab_lets_go()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		var third = Store.OpenTab();
+		var log = OpenLog(third);
+		third.YieldRequested += async request => await AppendNodesAsync(log, streamId, 1); // after A looked, before A holds the log alone
+
+		await Assert.That(await tabs.A.StartFreshIfLongAsync()).IsFalse();
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4);
+	}
+
+	[Test]
+	public async Task Should_land_a_waiting_write_when_the_log_was_not_cleared_after_all()
+	{
+		var streamId = Guid.NewGuid();
+		var tabs = await OpenTwoTabsAsync(streamId);
+		Store.OpenTab().Hung = true; // A waits for it in vain, while B has let go
+		tabs.A.ReleaseWait = TimeSpan.FromMilliseconds(400);
+		var released = CatchRelease(tabs.B);
+
+		var starting = tabs.A.StartFreshIfLongAsync();
+		await tabs.TabB.LetGo.WaitAsync(TimeSpan.FromSeconds(5));
+		var write = tabs.LogB.AppendAsync(NodeAdded(streamId, Guid.CreateVersion7(), Guid.NewGuid()));
+		await Assert.That(write.IsCompleted).IsFalse();
+
+		await Assert.That(await starting).IsFalse();
+		await write;
+		await Assert.That(await released.Task.WaitAsync(TimeSpan.FromSeconds(5))).IsFalse();
+		await Assert.That(await tabs.LogA.ReadStreamAsync(streamId).CountAsync()).IsEqualTo(4).Because("the edit is in the log: the next load sends it");
+	}
+
+	[Test]
 	public async Task Should_never_save_the_old_cursor_of_a_tab_that_let_go()
 	{
 		var streamId = Guid.NewGuid();
@@ -356,7 +438,7 @@ public class SharedBrowserLogTests : TestsStateManagement
 		var stateA = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, ServerWatermark = Guid.CreateVersion7(), });
 		var stateB = new RememberedState(new EventReplicationState { LastEventIdFromMe = last.EventId, LastSequenceFromMe = last.SequenceId, });
 		var cursorB = new EventReplicationState { LastSequenceFromMe = unsentInB ? first.SequenceId : last.SequenceId, };
-		var a = CreateReplication(logA, streamId, stateA, startFreshAfter: 2);
+		var a = CreateReplication(logA, streamId, stateA, startFreshAfter: 2, new EventReplicationState { MyNodeId = stateA.Saved!.MyNodeId, LastSequenceFromMe = last.SequenceId, });
 		var b = CreateReplication(logB, streamId, stateB, startFreshAfter: 0, cursorB);
 		return new TwoTabs(tabB, logA, logB, a, b, stateA, stateB);
 	}
@@ -441,6 +523,14 @@ public class SharedBrowserLogTests : TestsStateManagement
 			return tab;
 		}
 
+		void Forget(Tab tab)
+		{
+			lock (_tabs)
+			{
+				_tabs.Remove(tab);
+			}
+		}
+
 		void TellOthers(Tab writer)
 		{
 			Tab[] others;
@@ -470,6 +560,14 @@ public class SharedBrowserLogTests : TestsStateManagement
 			// Let go for another tab's clear: completes once this tab has the store again, true when it was cleared.
 			TaskCompletionSource<bool>? _back;
 
+			readonly TaskCompletionSource _letGo = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+			/// <summary>Completes once this tab let go.</summary>
+			public Task LetGo => _letGo.Task;
+
+			/// <summary>The person closed this tab: nobody asks it any more.</summary>
+			public void Close() => store.Forget(this);
+
 			// Cleared under this tab's copy: every write is refused, as the page's script refuses it.
 			volatile bool _stale;
 
@@ -495,6 +593,7 @@ public class SharedBrowserLogTests : TestsStateManagement
 					if (letGo)
 					{
 						_back = back;
+						_letGo.TrySetResult();
 					}
 				}
 				return letGo;

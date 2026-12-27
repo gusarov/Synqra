@@ -26,15 +26,11 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
     test yet: it repeats every facet a node may hold several of (two equal labels), and it brings back a node deleted before it;
   - an edit of the master's entity that is in the log before its only snapshot (one tab resyncs while another writes): the entity
     is not there yet when the edit is folded, so the resynced tab and every reload show the old value. It fails now too.
-- [ ] **Force Resync with another tab open can leave a hole (on main too).** The other tab stores a live event and its high
-  watermark into the cleared log, and the resyncing tab resumes from that watermark, past history it never took (review of
-  #231: 1 of 4 items, with "caught up" showing). A resync must hold off the other tabs' writes, or resume from the floor.
-  One event stored between the wipe and the reload is enough, whether the other tab wrote it or received it: the resynced tab
-  shows 0 nodes and "caught up", and the other tab does too once it reloads. The schema records make no difference to this.
-- [ ] **Force Resync in one tab stops another from sending.** The wipe (`clearStore`) takes the log's schema records too, and a tab
-  still open keeps writing records that point at them. Once its cached copy of such a record is collected, reading it back throws
-  ("No schema record is known for slot 1"), and that tab sends nothing more while it shows as online. Its writes stay in the shared
-  log and reach the master once any tab over that log opens again: opening it writes the schema record back.
+- [ ] **A corrupt local log is wiped without asking the other tabs.** Force Resync and a fresh start clear the log only while
+  holding it alone, and a tab that let go writes nothing until it reloads. The wipe at start over a log that cannot be read
+  (`EventReplicationService.ExecuteAsync`) still goes ahead under the other tabs: their next write lands in the emptied log.
+- [ ] **A Force Resync over a log that cannot be read does not say what it drops.** Unsent edits stop a resync, but a record that
+  cannot be deserialized can never be sent, so it is logged and dropped with the log. The person should be told how many and agree.
 - [ ] **Server log retention.** Nothing truncates the master's Mongo log. Snapshots make a cold client independent of
   history, so a retention policy (keep N days, or everything after the oldest watermark a client still resumes from) is now
   possible; decide it with the undo/audit needs of the command log.
