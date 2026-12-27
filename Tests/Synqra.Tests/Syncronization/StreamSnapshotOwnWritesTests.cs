@@ -127,14 +127,16 @@ internal partial class StreamSnapshotSyncronizationTests
 		await ExpectKeptAsync(next, master, "after a reload", writes);
 	}
 
-	/// <summary>Force Resync in one tab: what the user writes in the other tab meanwhile disappears from it while they look at it.</summary>
+	/// <summary>
+	/// Force Resync in one tab: the other tab is told, and what the user writes there before it reloads is refused, not taken and then
+	/// lost. Once it reloaded, what they write is kept by both tabs and the master.
+	/// </summary>
 	[Test]
 	[Category(KeepsOwnWrites)]
 	public async Task A_resync_in_one_tab_takes_nothing_from_the_other()
 	{
 		var streamId = Guid.NewGuid();
-		var hold = new SnapshotHold();
-		var master = await StartHoldingMasterAsync(streamId, hold);
+		var master = await StartMasterAsync(streamId, mongo: false);
 		var ids = await BuildSceneAsync(master, SceneNodes);
 		var browser = new Browser();
 		var other = await StartTabAsync(master, streamId, browser);
@@ -142,20 +144,26 @@ internal partial class StreamSnapshotSyncronizationTests
 		var resynced = await StartTabAsync(master, streamId, browser);
 		await ExpectSameSceneAsync(resynced, master, "the tab to resync holds the master's scene");
 
-		await Replication(resynced).ClearLocalStorageAsync();
+		var released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+		Replication(other).LocalLogReleased += reset => released.TrySetResult(reset);
+		// Until its send loop has walked what it received, the other tab keeps the log.
+		await WaitUntilAsync(async () => await Replication(resynced).TryClearLocalStorageAsync(TimeSpan.FromSeconds(1.5)) == ClearOutcome.Cleared, "the other tab let go and the log is wiped");
+		await Assert.That(await released.Task.WaitAsync(TimeSpan.FromSeconds(10))).IsTrue();
+		await Assert.ThrowsAsync<InvalidOperationException>(async () => await RenameAsync(other.StoreContext, ids[3], "refused rename"));
 		await EndTabAsync(resynced);
-		hold.Arm();
-		var reloaded = await StartTabAsync(master, streamId, browser);
-		await hold.Reached;
-		var id = other.StoreContext.IdProvider.CreateComponentId();
-		await AddAsync(other.StoreContext, id, id, new SnapshotSceneNode { Name = "own node", Size = 1, });
-		await RenameAsync(other.StoreContext, ids[3], "own rename");
-		await WaitForNamesAsync(master, "own node", "own rename");
-		hold.Release();
-		await WaitForSnapshotsAsync(reloaded, 1);
+		await EndTabAsync(other);
 
-		// Only this tab: the resynced one loses the rename without compaction too, its log holds it before the only snapshot (TODO.md, "Client log compaction").
-		await ExpectKeptAsync(other, master, "live, in the tab that was not resynced", "own node", "own rename");
+		var reloaded = await StartTabAsync(master, streamId, browser);
+		await WaitForSnapshotsAsync(reloaded, 1);
+		var reloadedOther = await StartTabAsync(master, streamId, browser);
+		await ExpectSameSceneAsync(reloadedOther, master, "the other tab holds the scene again");
+		var id = reloadedOther.StoreContext.IdProvider.CreateComponentId();
+		await AddAsync(reloadedOther.StoreContext, id, id, new SnapshotSceneNode { Name = "own node", Size = 1, });
+		await RenameAsync(reloadedOther.StoreContext, ids[3], "own rename");
+		await WaitForNamesAsync(master, "own node", "own rename");
+
+		await ExpectKeptAsync(reloadedOther, master, "in the tab that wrote", "own node", "own rename");
+		await ExpectKeptAsync(reloaded, master, "in the resynced tab", "own node", "own rename");
 	}
 
 	/// <summary>A stored snapshot with a damaged chunk empties the page: every node it cannot read, and the user's own, disappears, and stays gone after a reload.</summary>

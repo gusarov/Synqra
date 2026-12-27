@@ -1,5 +1,3 @@
-using Synqra.AppendStorage;
-
 namespace Synqra.BlobStorage;
 
 /// <summary>
@@ -8,9 +6,13 @@ namespace Synqra.BlobStorage;
 /// </summary>
 public interface ISharedBlobStorage
 {
-	/// <inheritdoc cref="ISharedAppendStorage.ClearAloneAsync"/>
+	/// <summary>
+	/// Asks every other holder to let go (<see cref="YieldRequested"/>), waiting at most <see cref="ClearRequest.Wait"/>. Holding it
+	/// alone: clears it when <see cref="ClearRequest.IsSafe"/> answers true, then runs <see cref="ClearRequest.Refill"/> before any
+	/// other holder has it again.
+	/// </summary>
 	Task<ClearOutcome> ClearAloneAsync(ClearRequest request, CancellationToken cancellationToken = default);
 
-	/// <inheritdoc cref="ISharedAppendStorage.YieldRequested"/>
+	/// <summary>Another holder wants to clear the store; answer through the request, before the handler's task ends.</summary>
 	event Func<YieldRequest, Task>? YieldRequested;
 }

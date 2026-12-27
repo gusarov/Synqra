@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using Microsoft.Playwright;
 
 namespace Contoso.Playwright;
@@ -87,6 +88,36 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		await second.EvaluateAsync("() => tab.add('new')");
 		Assert.That(await ReadKeysAsync(second), Is.EqualTo(new[] { "new" }));
 	}
+
+	/// <summary>The app's own page: its storage and replication answer, not a stand-in, and an edit made after the clear is not stored.</summary>
+	[Test]
+	public async Task Should_let_go_of_the_log_in_the_app_and_store_nothing_after_the_clear()
+	{
+		using var server = new HttpClient { BaseAddress = _server };
+		using var response = await server.PostAsync("api/streams", null);
+		var stream = (await response.EnsureSuccessStatusCode().Content.ReadFromJsonAsync<StreamCreated>())!.StreamId;
+		var context = await NewContext();
+		var app = await context.NewPageAsync();
+		await app.GotoAsync(new Uri(_server, $"seeding?stream={stream:D}&build=2").ToString());
+		await Expect(app.GetByTestId("welcome-count")).ToHaveTextAsync("1", new() { Timeout = 60_000 });
+		var clearing = await context.NewPageAsync();
+		await clearing.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+		await LoadScriptAsync(clearing);
+		await clearing.EvaluateAsync("name => { tab.db = 'Synqra-' + name; tab.log = name; }", $"Events-{stream:N}");
+
+		Assert.That(await clearing.EvaluateAsync<string[]>("async () => Array.from(await tab.script.getKeys(tab.db, 'blobs', tab.log, null, false, 100))"), Is.Not.Empty, "the app's log is the one looked at");
+
+		// Until its first events are acknowledged the app declines, and the lock is asked for again.
+		await clearing.WaitForFunctionAsync("async () => { window.handle = await tab.script.acquireAlone(tab.db, 'blobs', 1500); return window.handle !== null; }", null, new() { Timeout = 30_000, PollingInterval = 500 });
+		Assert.That(await clearing.EvaluateAsync<bool>("async () => { const cleared = await tab.script.clearAlone(tab.db, 'blobs', tab.log, window.handle); tab.script.releaseAlone(tab.db, window.handle); return cleared; }"), Is.True);
+		await app.GetByTestId("itemName").FillAsync("made after the clear");
+		await app.GetByTestId("btnAdd").ClickAsync();
+		await Task.Delay(1500);
+
+		Assert.That(await clearing.EvaluateAsync<string[]>("async () => Array.from(await tab.script.getKeys(tab.db, 'blobs', tab.log, null, false, 100))"), Is.Empty, "neither the edit nor a cursor of the app's old copy is stored");
+	}
+
+	sealed record StreamCreated(Guid StreamId);
 
 	async Task ExpectKeptAsync(IPage first, IPage second)
 	{

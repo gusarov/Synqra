@@ -1,6 +1,6 @@
-namespace Synqra.AppendStorage;
+namespace Synqra;
 
-/// <summary>What <see cref="ISharedAppendStorage.ClearAloneAsync"/> did. No zero: an unset outcome is never read as cleared.</summary>
+/// <summary>What clearing a shared storage while holding it alone did. No zero: an unset outcome is never read as cleared.</summary>
 public enum ClearOutcome
 {
 	/// <summary>Cleared while no other holder had it; the refill ran before any had it again.</summary>

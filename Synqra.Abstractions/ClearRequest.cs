@@ -1,6 +1,6 @@
-namespace Synqra.AppendStorage;
+namespace Synqra;
 
-/// <summary>A request to clear a shared storage while holding it alone (<see cref="ISharedAppendStorage.ClearAloneAsync"/>).</summary>
+/// <summary>A request to clear a shared storage while holding it alone.</summary>
 /// <param name="Wait">How long the other holders have to let go.</param>
 /// <param name="IsSafe">Run while holding it alone, before the clear: true lets it clear.</param>
 /// <param name="Refill">

@@ -1,7 +1,7 @@
-namespace Synqra.AppendStorage;
+namespace Synqra;
 
 /// <summary>
-/// Another holder of a shared storage asks this one to let go so it can clear it (<see cref="ISharedAppendStorage.YieldRequested"/>).
+/// Another holder of a shared storage asks this one to let go so it can clear it.
 /// A handler that does not decline lets go when its task ends.
 /// </summary>
 /// <param name="wasReset">Completes once this holder has the storage again: true when it was cleared meanwhile.</param>

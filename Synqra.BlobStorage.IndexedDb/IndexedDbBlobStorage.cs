@@ -3,7 +3,6 @@ using Microsoft.JSInterop;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Synqra;
-using Synqra.AppendStorage;
 using Synqra.BlobStorage;
 
 namespace Synqra.BlobStorage.IndexedDb;
