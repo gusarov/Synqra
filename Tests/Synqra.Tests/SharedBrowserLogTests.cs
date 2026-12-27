@@ -144,6 +144,43 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(failures.Count).IsEqualTo(1);
 	}
 
+	/// <summary>
+	/// A listener of the log's stored events throws. The events are stored, so the submit succeeds and no failure is told: an app
+	/// told "not stored" would invite the edit again, and the log would hold it twice.
+	/// </summary>
+	[Test]
+	public async Task Should_not_tell_a_stored_command_as_failed_when_a_listener_of_the_log_throws()
+	{
+		var store = (IObjectStore)await ServiceProvider.GetRequiredService<IProjectionProvider>().GetAsync(Guid.NewGuid());
+		var failures = CatchCommandFailures(store);
+		var told = 0;
+		var log = (ICommittedEventSource)ServiceProvider.GetRequiredService<IEventLog>();
+		log.EventsCommitted += _ => throw new NotSupportedException("a listener's own fault");
+		log.EventsCommitted += _ => told++;
+
+		await store.SubmitCommandAsync(AddNode(store, Guid.NewGuid()));
+
+		await Assert.That(Store.Count).IsGreaterThan(0).Because("the command's events are stored");
+		await Assert.That(failures.Count).IsEqualTo(0);
+		await Assert.That(told).IsEqualTo(1).Because("the listeners after the one that threw are still told");
+	}
+
+	/// <summary>One listener of a failed command throws: the ones after it are told all the same.</summary>
+	[Test]
+	public async Task Should_tell_every_listener_of_a_failed_command_when_one_of_them_throws()
+	{
+		var store = (IObjectStore)await ServiceProvider.GetRequiredService<IProjectionProvider>().GetAsync(Guid.NewGuid());
+		((ICommandFailureSource)store).CommandFailed += _ => throw new NotSupportedException("a listener's own fault");
+		var failures = CatchCommandFailures(store); // added after the one that throws
+		var refusal = new IOException("the store is down");
+		Store.BeforeNextAppend = () => Task.FromException(refusal);
+
+		var thrown = await Assert.ThrowsAsync<IOException>(() => store.SubmitCommandAsync(AddNode(store, Guid.NewGuid())));
+
+		await Assert.That(thrown).IsSameReferenceAs(refusal);
+		await Assert.That(failures.Count).IsEqualTo(1);
+	}
+
 	List<CommandFailure> CatchCommandFailures(IObjectStore store)
 	{
 		var failures = new List<CommandFailure>();

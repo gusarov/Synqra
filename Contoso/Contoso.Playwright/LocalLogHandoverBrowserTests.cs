@@ -89,6 +89,26 @@ public class LocalLogHandoverBrowserTests : BrowserTest
 		Assert.That(await ReadKeysAsync(second), Is.EqualTo(new[] { "new" }));
 	}
 
+	/// <summary>
+	/// The browser refuses the open itself (it throws at once, as with storage turned off). The caller gets that error, not one
+	/// of the script's own, and the failed open is not kept: the next call opens the database.
+	/// </summary>
+	[Test]
+	public async Task Should_pass_on_an_open_the_browser_refused_and_open_again_at_the_next_call()
+	{
+		var page = await (await NewContext()).NewPageAsync();
+		await page.AddInitScriptAsync("{ const open = IDBFactory.prototype.open; window.refused = true; IDBFactory.prototype.open = function (...args) { if (window.refused) { throw new DOMException('injected: storage is refused', 'SecurityError'); } return open.apply(this, args); }; }");
+		await page.GotoAsync(new Uri(_server, "_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js").ToString());
+
+		var refused = await page.EvaluateAsync<string>("async () => { const script = await import('/_content/Synqra.BlobStorage.IndexedDb/indexedDbJsInterop.js'); return script.initialize('handover', 'blobs').then(() => 'opened', e => `${e.name}: ${e.message}`); }");
+		Assert.That(refused, Is.EqualTo("SecurityError: injected: storage is refused"));
+
+		await page.EvaluateAsync("() => { window.refused = false; }");
+		await LoadScriptAsync(page);
+		await page.EvaluateAsync("() => tab.add('after')");
+		Assert.That(await ReadKeysAsync(page), Is.EqualTo(new[] { "after" }));
+	}
+
 	/// <summary>A browser without Web Locks (an insecure origin): a page that was frozen writes on once it is back, as it did before there were locks.</summary>
 	[Test]
 	public async Task Should_write_after_a_freeze_in_a_browser_without_locks()

@@ -376,7 +376,30 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		}
 		finally
 		{
-			_sequencer.Resolve(streamId, stamps, committed, () => EventsCommitted?.Invoke(batch));
+			_sequencer.Resolve(streamId, stamps, committed, () => TellCommitted(batch));
+		}
+	}
+
+	/// <summary>
+	/// Tells each listener of the stored events. One that throws is logged and not passed on: the events are stored, and the
+	/// writer told otherwise would take its write for lost and write it again.
+	/// </summary>
+	void TellCommitted(IReadOnlyList<Event> batch)
+	{
+		if (EventsCommitted is { } listeners)
+		{
+			foreach (var listener in listeners.GetInvocationList().Cast<Action<IEnumerable<Event>>>())
+			{
+				try
+				{
+					listener(batch);
+				}
+				catch (Exception ex)
+				{
+					// Tolerable: the append itself succeeded, which is all its caller is told; the listener's failure is on record.
+					EmergencyLog.Default.LogError(ex, "EventLog: an EventsCommitted listener threw; the events are stored.");
+				}
+			}
 		}
 	}
 

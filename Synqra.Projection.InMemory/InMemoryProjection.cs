@@ -536,14 +536,19 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 	{
 		if (!progress.IsStored && CommandFailed is { } listeners)
 		{
-			try
+			var failure = new CommandFailure(command, exception, progress.IsApplied ? CommandFailureKind.AppliedNotStored : CommandFailureKind.NotApplied);
+			foreach (var listener in listeners.GetInvocationList().Cast<Action<CommandFailure>>())
 			{
-				listeners(new CommandFailure(command, exception, progress.IsApplied ? CommandFailureKind.AppliedNotStored : CommandFailureKind.NotApplied));
-			}
-			catch (Exception ex)
-			{
-				// Tolerable: the caller still gets the command's own exception, which a listener's must not replace.
-				EmergencyLog.Default.LogError(ex, "InMemoryProjection: a CommandFailed listener threw.");
+				try
+				{
+					listener(failure);
+				}
+				catch (Exception ex)
+				{
+					// Tolerable: the caller still gets the command's own exception, which a listener's must not replace, and the
+					// listeners after this one are still told.
+					EmergencyLog.Default.LogError(ex, "InMemoryProjection: a CommandFailed listener threw.");
+				}
 			}
 		}
 	}
