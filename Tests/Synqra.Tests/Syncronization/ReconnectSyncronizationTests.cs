@@ -577,6 +577,41 @@ internal class ReconnectSyncronizationTests : BaseTest
 	}
 #endif
 
+#if NET10_0_OR_GREATER
+	/// <summary>A client whose master refuses the stream its HELLO names sends none of its unsent events, keeps its send position and ends its run.</summary>
+	[Test]
+	public async Task Should_keep_unsent_events_when_the_master_refuses_the_named_stream()
+	{
+		var streamA = Guid.NewGuid();
+		var nodeMaster = new SynqraTestNode(Guid.NewGuid(), builder => { }, masterHost: true, useRealEndpoint: true);
+		await nodeMaster.Started;
+		var nodeA = new SynqraTestNode(streamA, builder => { }) { HelloKind = ReplicationHelloKind.SubscribeTo, ScopedTo = Guid.NewGuid() }; // no port yet: its write stays unsent
+		await nodeA.Started;
+		try
+		{
+			nodeA.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "unsent, of stream A" });
+			var replication = nodeA.Host.Services.GetRequiredService<EventReplicationService>();
+			var state = nodeA.Host.Services.GetRequiredService<EventReplicationState>();
+
+			nodeA.Port = nodeMaster.Port; // the master is reachable now, and scopes the connection to another stream
+			await replication.ExecuteTask!.WaitAsync(TimeSpan.FromMilliseconds(PropagationTimeoutMs)); // the run ends by itself when it halts
+
+			await Assert.That(replication.ReloadRequired).IsTrue();
+			await Assert.That(state.LastEventIdFromMe).IsEqualTo(default(Guid));
+			var stored = 0;
+			await foreach (var _ in nodeMaster.Events.GetAllAsync())
+			{
+				stored++;
+			}
+			await Assert.That(stored).IsEqualTo(0).Because("no event of the client reached the master");
+		}
+		finally
+		{
+			await StopAsync(nodeA, nodeMaster);
+		}
+	}
+#endif
+
 	async Task WaitUntilAsync(Func<bool> condition, string what, TimeSpan? within = null)
 	{
 		var budget = within ?? TimeSpan.FromMilliseconds(PropagationTimeoutMs);

@@ -452,6 +452,7 @@ public static class SynqraReplicationEndpointExtensions
 			// mutated live by Subscribe/Unsubscribe frames. Only ever touched under broadcastGate, so
 			// the broadcast loop's reads never race a subscription change.
 			var active = new HashSet<Guid>();
+			Guid? refusedStream = null;
 			switch (helloKind)
 			{
 				case ReplicationHelloKind.NoAutoSubscription:
@@ -471,14 +472,37 @@ public static class SynqraReplicationEndpointExtensions
 					var helloTarget = new Guid(helloBytes.AsSpan(25, 16));
 					// Authorize against the ceiling — an unscoped host (no connectionStream) admits any
 					// stream; a scoped host admits only streams in the grantable set. A rejected target
-					// simply leaves the active set empty; the ack below reveals what actually took.
+					// ends the connection (RefuseUngrantedHelloStream); with that off it leaves the active
+					// set empty, and the ack below reveals what actually took.
 					if (connectionStream is null || grantable.Contains(helloTarget))
 					{
 						active.Add(helloTarget);
 					}
+					else if ((ctx.RequestServices.GetService<IOptions<SynqraReplicationEndpointOptions>>()?.Value ?? new SynqraReplicationEndpointOptions()).RefuseUngrantedHelloStream)
+					{
+						refusedStream = helloTarget;
+					}
 					break;
 				default:
 					throw new InvalidOperationException($"Protocol negotiation failed: unknown HELLO kind {helloBytes[24]}.");
+			}
+			if (refusedStream is Guid namedStream)
+			{
+				// The client believes it writes to the stream it named: its events are not read, so none is stored under this connection's own.
+				logger?.LogWarning("Synqra replication: a connection scoped to stream {Stream} named stream {Named} in its HELLO, which it may not read; closed.", connectionStream, namedStream);
+				using var closing = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+				closing.CancelAfter(TimeSpan.FromSeconds(5));
+				try
+				{
+					// The whole handshake: what the client already sent is read and dropped, so the close reaches it and not a reset.
+					await socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "the connection may not read the stream its HELLO names", closing.Token);
+				}
+				catch (Exception ex) when (ex is OperationCanceledException or WebSocketException)
+				{
+					// Tolerable: the client left or never answered the close, and the connection ends here either way.
+					logger?.LogInformation(ex, "Synqra replication: the refused connection scoped to stream {Stream} did not complete the close.", connectionStream);
+				}
+				return;
 			}
 			#endregion
 

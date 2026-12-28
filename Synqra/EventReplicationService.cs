@@ -542,6 +542,8 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			_snapshotChunks.Clear();
 			// Whether the master's version lets this run go on: nothing but the HELLO is sent before it is known.
 			var versionChecked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+			// Whether the master subscribed this connection to the stream its HELLO named: no event is sent before it is known.
+			var streamConfirmed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 			// The events read and not yet stored (Accept, StoreArrivedAsync): the new ones, the furthest resume point and the frame count.
 			var arrived = new List<Event>();
 			var arrivedWatermark = default(Guid);
@@ -556,6 +558,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 				if (magicBytes == null || magicBytes.Length == 0)
 				{
 					IsOnline = false;
+					HaltWhenRefused(wsConnection);
 					return;
 				}
 				if (magicBytes.Length < 8)
@@ -594,6 +597,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					{
 						await StoreArrivedAsync();
 						IsOnline = false;
+						HaltWhenRefused(wsConnection);
 						break;
 					}
 					var operation = ReadOperation(bytes);
@@ -613,6 +617,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 							// own UI off the confirmed set. Sent after HELLO and every sub/unsub.
 							_activeStreams = state.Streams as IReadOnlyCollection<Guid> ?? state.Streams.ToArray();
 							ConfirmNamedStream(state);
+							streamConfirmed.TrySetResult(ConfirmConfiguredStream(state));
 							break;
 						case EventEnvelope envelope:
 							Accept(envelope);
@@ -803,6 +808,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					// The socket broke (or was cut) under the probe: the reader sees it too and ends this connection.
 					EmergencyLog.Default.Log(_cutBy is null ? LogLevel.Error : LogLevel.Information, ex, $"EventReplicationService: the catch-up probe could not be sent{CutNote}; reconnecting.");
 				}
+				await Task.WhenAny(streamConfirmed.Task, reader); // a master that did not take the named stream would file this client's events under another
 				Wake(); // whatever the last run left unacknowledged goes now, not at the next local write
 			}
 
@@ -1139,6 +1145,42 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 			{
 				_snapshotRefused = true;
 				throw new InvalidOperationException($"EventReplicationService: the master did not subscribe this connection to stream {StreamKey}, which its snapshot request named; reconnecting with {_config.HelloKind}.");
+			}
+		}
+	}
+
+	// The configured HELLO names a stream (SubscribeTo, SubscribeToSnapshot), unlike a snapshot request sent in place of UserDefaultMainStream.
+	bool NamesStream => _config.HelloKind is ReplicationHelloKind.SubscribeTo or ReplicationHelloKind.SubscribeToSnapshot;
+
+	Guid NamedStream => _config.InitialSubscribeStreamId ?? StreamKey;
+
+	/// <summary>
+	/// The first answer to a HELLO that names a stream by configuration: a master that did not subscribe the connection to it
+	/// reads this client's events as another stream's, so the run halts with its unsent events and its send position as they are.
+	/// </summary>
+	bool ConfirmConfiguredStream(SubscriptionState state)
+	{
+		var confirmed = !NamesStream || state.Streams.Contains(NamedStream);
+		if (!confirmed)
+		{
+			Halt($"the master did not subscribe this connection to stream {NamedStream}, which its HELLO named: it serves this connection as another stream", null);
+		}
+		return confirmed;
+	}
+
+	/// <summary>A master that closed the connection as a policy violation refused the stream its HELLO named: connecting again would be refused again.</summary>
+	void HaltWhenRefused(WebSocket connection)
+	{
+		if (connection.CloseStatus == WebSocketCloseStatus.PolicyViolation)
+		{
+			if (NamesStream)
+			{
+				Halt($"the master refused stream {NamedStream}, which this connection's HELLO named ({connection.CloseStatusDescription})", null);
+			}
+			else if (_helloNamedStream)
+			{
+				_helloNamedStream = false;
+				_snapshotRefused = true; // the snapshot request named the stream; the next connection asks with the configured kind
 			}
 		}
 	}
