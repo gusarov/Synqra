@@ -661,7 +661,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 					}
 				}
 			}
-			var reader = ObserveAsync(Reader());
+			var reader = ObserveAsync(Reader(), wsConnection);
 			// The send loop ends this connection once it sees the reader complete, so it is woken only after: a wake from inside the
 			// reader came before the task completed, and the loop could find it still running, take another pass and wait for a wake
 			// that never came (a cold client writes nothing), never reconnecting.
@@ -1657,7 +1657,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	/// Waits for a connection's reader. Whatever ends it ends the connection, which the service then opens again: its exception
 	/// was left in an unobserved task, so replication stalled with no trace and IsOnline stayed true (dev 2026-10-23).
 	/// </summary>
-	async Task ObserveAsync(Task reader)
+	async Task ObserveAsync(Task reader, WebSocket connection)
 	{
 		try
 		{
@@ -1675,6 +1675,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			// Tolerable: the next connection resumes from the persisted cursor. A frame that fails every time shows as repeated errors.
 			EmergencyLog.Default.LogError(ex, "EventReplicationService: the reader stopped on an exception; reconnecting.");
+			HaltWhenRefused(connection); // a browser's socket throws on the master's close, where others end the read
 		}
 		finally
 		{
