@@ -61,6 +61,7 @@ public class SnapshotFoldTests : TestsStateManagement
 			ser.Map(250, typeof(TestComponentNode));
 			ser.Map(251, typeof(TestUniqueComponent));
 			ser.Map(252, typeof(TestTaggingComponent));
+			ser.Map(253, typeof(HierarchyLink));
 		});
 	}
 
@@ -94,6 +95,198 @@ public class SnapshotFoldTests : TestsStateManagement
 		await Assert.That(nodes["a"].Components.OfType<TestTaggingComponent>().Select(x => x.Tag)).IsEquivalentTo(["after the veto"]);
 		await Assert.That(nodes["b"].Components.OfType<TestUniqueComponent>().Select(x => x.Subject)).IsEquivalentTo(["b's own"]);
 		await Assert.That(projection.GetLastEventId(a)).IsEqualTo(versionA).Because("an entity keeps the version it had on the master");
+	}
+
+	/// <summary>A damaged chunk stops the load with the decoder's own exception chained; it is never a state with records missing.</summary>
+	[Test]
+	public async Task Should_stop_the_load_with_the_original_chained_when_a_chunk_does_not_decode()
+	{
+		var stream = Guid.NewGuid();
+		var snapshot = ComposeSnapshot(stream, [new() { ComponentId = Guid.CreateVersion7(), Data = new TestComponentNode { Name = "a" } }]);
+		snapshot.Chunks[0].Payload = snapshot.Chunks[0].Payload.ToArray().Take(5).ToArray();
+
+		var stopped = await Assert.ThrowsAsync<Exception>(() => LoadAsync(CreateProjection(stream), snapshot));
+
+		await Assert.That(stopped!.InnerException).IsNotNull();
+		await Assert.That(stopped.Message).Contains(snapshot.Header.SnapshotId.ToString()).Because("the message names the snapshot");
+	}
+
+	/// <summary>A header this build refuses (a type it does not map) stops the load; the catch-up must not step over the whole state.</summary>
+	[Test]
+	public async Task Should_stop_the_load_when_the_stored_header_is_refused()
+	{
+		var stream = Guid.NewGuid();
+		var snapshot = ComposeSnapshot(stream, [new() { ComponentId = Guid.CreateVersion7(), Data = new TestComponentNode { Name = "a" } }]);
+		snapshot.Header.Types.Add(new SnapshotType { MapId = 300, TypeId = Guid.NewGuid(), Version = 1, });
+
+		var stopped = await Assert.ThrowsAsync<Exception>(() => LoadAsync(CreateProjection(stream), snapshot));
+
+		await Assert.That(stopped!.InnerException is SnapshotSchemaRefusedException).IsTrue();
+	}
+
+	/// <summary>Two tabs opened together each store the snapshot they asked for, the older one last: it changes nothing.</summary>
+	[Test]
+	public async Task Should_hold_the_newer_snapshots_state_when_an_older_one_follows_it()
+	{
+		var stream = Guid.NewGuid();
+		var a = Guid.CreateVersion7();
+		var b = Guid.CreateVersion7();
+		var deleted = Guid.CreateVersion7();
+		var tag = Guid.CreateVersion7();
+		var link = Guid.CreateVersion7();
+		var start = DateTimeOffset.UtcNow;
+		var olderVersion = Guid.CreateVersion7(start);
+		var newerVersion = Guid.CreateVersion7(start.AddSeconds(1));
+		var older = ComposeSnapshot(stream,
+		[
+			new() { ComponentId = a, Version = olderVersion, Data = new TestComponentNode { Name = "old name" } },
+			new() { ComponentId = b, Version = olderVersion, Data = new TestComponentNode { Name = "b" } },
+			new() { ComponentId = deleted, Version = olderVersion, Data = new TestComponentNode { Name = "deleted since" } },
+			new() { ComponentId = tag, Owner = a, Data = new TestTaggingComponent { Tag = "tag" } },
+			new() { ComponentId = link, Owner = a, Data = new HierarchyLink { SourceId = a, TargetId = b } },
+		]);
+		older.Header.Watermark = Guid.CreateVersion7(start.AddSeconds(2));
+		var newer = ComposeSnapshot(stream,
+		[
+			new() { ComponentId = a, Version = newerVersion, Data = new TestComponentNode { Name = "new name" } },
+			new() { ComponentId = b, Version = newerVersion, Data = new TestComponentNode { Name = "b" } },
+			new() { ComponentId = tag, Owner = a, Data = new TestTaggingComponent { Tag = "tag" } },
+			new() { ComponentId = link, Owner = a, Data = new HierarchyLink { SourceId = a, TargetId = b } },
+		]);
+		newer.Header.Watermark = Guid.CreateVersion7(start.AddSeconds(3));
+		var projection = CreateProjection(stream);
+
+		await LoadAsync(projection, newer, older);
+
+		using (Assert.Multiple()) // each way the older one could show, all named
+		{
+			var nodes = projection.GetCollection<TestComponentNode>().ToList();
+			await Assert.That(nodes.Select(x => x.Name)).IsEquivalentTo(["new name", "b"]);
+			await Assert.That(projection.GetLastEventId(a)).IsEqualTo(newerVersion).Because("an older snapshot never lowers a version");
+			var node = nodes.Single(x => projection.GetId(x) == a);
+			await Assert.That(node.Components.OfType<TestTaggingComponent>().Count()).IsEqualTo(1);
+			await Assert.That(node.Components.OfType<HierarchyLink>().Count()).IsEqualTo(1);
+		}
+
+		await LoadAsync(projection, ComposeRename(projection, stream, a, "renamed after both"));
+
+		await Assert.That(projection.GetCollection<TestComponentNode>().Select(x => x.Name)).IsEquivalentTo(["renamed after both", "b"]);
+	}
+
+	[Test]
+	public async Task Should_apply_the_events_after_a_snapshot()
+	{
+		var stream = Guid.NewGuid();
+		var a = Guid.CreateVersion7();
+		var projection = CreateProjection(stream);
+		var rename = ComposeRename(projection, stream, a, "renamed");
+
+		await LoadAsync(projection, ComposeSnapshot(stream, [new() { ComponentId = a, Data = new TestComponentNode { Name = "a" } }]), rename);
+
+		await Assert.That(projection.GetCollection<TestComponentNode>().Select(x => x.Name)).IsEquivalentTo(["renamed"]);
+		await Assert.That(projection.GetLastEventId(a)).IsEqualTo(rename.EventId);
+	}
+
+	/// <summary>Own writes land in the log before an awaited snapshot that already holds them: they are kept once, at the later version.</summary>
+	[Test]
+	public async Task Should_keep_what_it_holds_when_a_snapshot_repeats_it()
+	{
+		var stream = Guid.NewGuid();
+		var a = Guid.CreateVersion7();
+		var tag = Guid.CreateVersion7();
+		var start = DateTimeOffset.UtcNow;
+		var projection = CreateProjection(stream);
+		var ownTag = ComposeAdded(projection, stream, a, tag, new TestTaggingComponent { Tag = "tag" });
+		ownTag.EventId = Guid.CreateVersion7(start.AddSeconds(1));
+		var snapshot = ComposeSnapshot(stream,
+		[
+			new() { ComponentId = a, Version = Guid.CreateVersion7(start), Data = new TestComponentNode { Name = "a" } },
+			new() { ComponentId = tag, Owner = a, Data = new TestTaggingComponent { Tag = "tag" } },
+			new() { ComponentId = Guid.CreateVersion7(), Owner = a, Data = new TestTaggingComponent { Tag = "a peer's" } },
+		]);
+
+		await LoadAsync(projection, ComposeAdded(projection, stream, a, a, new TestComponentNode { Name = "a" }), ownTag, snapshot);
+
+		using var all = Assert.Multiple();
+		await Assert.That(projection.GetCollection<TestComponentNode>().Single().Components.OfType<TestTaggingComponent>().Select(x => x.Tag)).IsEquivalentTo(["tag", "a peer's"]);
+		await Assert.That(projection.GetLastEventId(a)).IsEqualTo(ownTag.EventId).Because("a snapshot never lowers a version");
+	}
+
+	/// <summary>A snapshot that failed halfway leaves its first records in the projection: the next load must not be handed that one.</summary>
+	[Test]
+	public async Task Should_load_afresh_after_a_snapshot_stopped_the_load_halfway()
+	{
+		var stream = Guid.NewGuid();
+		var a = Guid.CreateVersion7();
+		var refused = ComposeSnapshot(stream,
+		[
+			new() { ComponentId = a, Data = new TestComponentNode { Name = "half" } },
+			new() { ComponentId = Guid.CreateVersion7(), Owner = Guid.CreateVersion7(), Data = new TestTaggingComponent { Tag = "of an entity the snapshot lacks" } },
+		]);
+		var keeper = new ScriptedKeeper { Log = [refused] };
+		var provider = new InMemoryProjectionProvider(ServiceProvider.GetRequiredService<IProjectionFactory>(), keeper);
+
+		var stopped = await Assert.ThrowsAsync<Exception>(() => provider.GetAsync(stream));
+		keeper.Log = [ComposeSnapshot(stream, [new() { ComponentId = a, Data = new TestComponentNode { Name = "whole" } }])];
+		var loaded = (InMemoryProjection)await provider.GetAsync(stream);
+
+		await Assert.That(stopped!.InnerException).IsNotNull();
+		await Assert.That(loaded.GetCollection<TestComponentNode>().Select(x => x.Name)).IsEquivalentTo(["whole"]);
+		await Assert.That(keeper.Replays).IsEquivalentTo([true, true]).Because("the fresh projection replays history");
+	}
+
+	/// <summary>Folds the log it is given, so a test can change it between two loads.</summary>
+	sealed class ScriptedKeeper : IProjectionKeeper
+	{
+		public List<Event> Log { get; set; } = [];
+
+		public List<bool> Replays { get; } = [];
+
+		public Task MaintainAsync(IReplayProjection projection, bool isReplay = false, CancellationToken cancellationToken = default)
+		{
+			Replays.Add(isReplay);
+			return projection.CatchUpAsync(_ => Log.ToAsyncEnumerable(), isReplay, cancellationToken);
+		}
+	}
+
+	ComponentAddedEvent ComposeAdded(InMemoryProjection projection, Guid stream, Guid owner, Guid id, object data)
+	{
+		var type = projection.TypeMetadataProvider.GetTypeMetadata(typeof(TestComponentNode));
+		return new ComponentAddedEvent
+		{
+			EventId = Guid.CreateVersion7(),
+			CommandId = Guid.CreateVersion7(),
+			StreamId = stream,
+			TargetId = owner,
+			TargetTypeId = type.TypeId,
+			CollectionId = type.CollectionId,
+			ComponentTypeId = projection.TypeMetadataProvider.GetTypeMetadata(data.GetType()).TypeId,
+			ComponentId = id,
+			Data = data,
+		};
+	}
+
+	InMemoryProjection CreateProjection(Guid stream) => (InMemoryProjection)ServiceProvider.GetRequiredService<IProjectionFactory>().Create(stream);
+
+	/// <summary>Folds the events as a log's records, through the catch-up every page load runs.</summary>
+	Task LoadAsync(InMemoryProjection projection, params Event[] log) => projection.CatchUpAsync(_ => log.ToAsyncEnumerable(), isReplay: true);
+
+	ComponentPropertyChangedEvent ComposeRename(InMemoryProjection projection, Guid stream, Guid id, string name)
+	{
+		var type = projection.TypeMetadataProvider.GetTypeMetadata(typeof(TestComponentNode));
+		return new ComponentPropertyChangedEvent
+		{
+			EventId = Guid.CreateVersion7(),
+			CommandId = Guid.CreateVersion7(),
+			StreamId = stream,
+			TargetId = id,
+			TargetTypeId = type.TypeId,
+			CollectionId = type.CollectionId,
+			ComponentTypeId = type.TypeId,
+			ComponentId = id,
+			PropertyName = nameof(TestComponentNode.Name),
+			NewValue = name,
+		};
 	}
 
 	StreamSnapshotEvent ComposeSnapshot(Guid stream, List<SnapshotRecord> records)

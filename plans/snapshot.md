@@ -134,6 +134,10 @@ reader of that projection has today; the repair is the projection rebuild, not t
   the chunks with the header's reader and applies each record as an in-memory `ComponentAddedEvent` (`IsReplay = true`; same
   materialization, link index and uniqueness checks as replay), roots first, each entity at its master version. Its cursor
   then moves past the record, and the backlog after `W` follows through the keeper as usual.
+- A snapshot that does not decode, or holds a record the projection cannot take, stops the load with `SnapshotUnreadableException`;
+  the original is chained and nothing is stepped over. A record held already by the same id (an own write) stays as it is.
+- Two tabs opened together each store the snapshot they asked for. One whose watermark is not past the last one folded adds
+  nothing and is left out whole, but it must still be readable.
 - The send loop never offers the record, and the endpoint refuses one if a client sends it anyway.
 - An event the master stamped at or before `W` is never applied again: a live push of an event committed before the cut can
   arrive after the newer backlog (found by the concurrent-writes test). At startup a log that begins with a snapshot sets `W`
@@ -148,7 +152,7 @@ Warm loads are covered by §5: the snapshot is the first record of the client's 
 after it, and the header kept with it is what makes a months-old snapshot readable. What remains of phase 2 is **compaction**:
 the client rewrites its snapshot from its in-memory state (same writer, §3) when the log past it grows beyond a threshold, and
 only then truncates the log below the new one — the "compaction horizon" of docs/model.md. A stored snapshot whose header a
-later build refuses must be dropped and fetched again (today the fold steps over it and logs an error). Tracked in TODO.md.
+later build refuses stops the load (`SnapshotUnreadableException`) until the log is cleared and it is fetched again. Tracked in TODO.md.
 
 ### 7. Follow-ups and open points
 
