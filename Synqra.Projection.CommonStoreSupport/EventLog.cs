@@ -322,22 +322,29 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 	protected abstract Guid Stamp(Event item, EventSequencer sequencer);
 
 	public Task AppendAsync(Event item, CancellationToken cancellationToken = default)
-		=> AppendOutsideClearAsync(item is StreamSnapshotEvent, () => AppendOneAsync(item, cancellationToken), cancellationToken);
+		=> AppendAsync(item, null, cancellationToken);
 
-	async Task AppendOneAsync(Event item, CancellationToken cancellationToken)
+	Task AppendAsync(Event item, AppendProgress? progress, CancellationToken cancellationToken)
+		=> AppendOutsideClearAsync(item is StreamSnapshotEvent, () => AppendOneAsync(item, progress, cancellationToken), cancellationToken);
+
+	async Task AppendOneAsync(Event item, AppendProgress? progress, CancellationToken cancellationToken)
 	{
 		RequireStream(item);
 		await SeedAsync(item.StreamId, cancellationToken);
 		Event[] batch = [item];
-		await AppendStampedAsync(item.StreamId, batch, [Stamp(item, _sequencer)], () => _inner.AppendAsync(item, cancellationToken));
+		await AppendStampedAsync(item.StreamId, batch, [Stamp(item, _sequencer)], progress, () => _inner.AppendAsync(item, cancellationToken));
 	}
 
-	public async Task AppendBatchAsync(IEnumerable<Event> items, CancellationToken cancellationToken = default)
+	public Task AppendBatchAsync(IEnumerable<Event> items, CancellationToken cancellationToken = default)
+		=> AppendBatchAsync(items, null, cancellationToken);
+
+	/// <summary>Appends, and marks <paramref name="progress"/> as stored before any listener hears of the events.</summary>
+	internal async Task AppendBatchAsync(IEnumerable<Event> items, AppendProgress? progress, CancellationToken cancellationToken)
 	{
 		var batch = items as IReadOnlyList<Event> ?? items.ToArray(); // stamped before and resolved after the insert: two passes
 		if (batch.Count == 1)
 		{
-			await AppendAsync(batch[0], cancellationToken);
+			await AppendAsync(batch[0], progress, cancellationToken);
 		}
 		else if (batch.Count > 1)
 		{
@@ -350,11 +357,11 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 					throw new InvalidOperationException("EventLog: a batch must belong to one stream.");
 				}
 			}
-			await AppendOutsideClearAsync(refills: false, () => AppendRunAsync(streamId, batch, cancellationToken), cancellationToken);
+			await AppendOutsideClearAsync(refills: false, () => AppendRunAsync(streamId, batch, progress, cancellationToken), cancellationToken);
 		}
 	}
 
-	async Task AppendRunAsync(Guid streamId, IReadOnlyList<Event> batch, CancellationToken cancellationToken)
+	async Task AppendRunAsync(Guid streamId, IReadOnlyList<Event> batch, AppendProgress? progress, CancellationToken cancellationToken)
 	{
 		await SeedAsync(streamId, cancellationToken);
 		var stamps = new Guid[batch.Count];
@@ -362,44 +369,28 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		{
 			stamps[i] = Stamp(batch[i], _sequencer);
 		}
-		await AppendStampedAsync(streamId, batch, stamps, () => _inner.AppendBatchAsync(batch, cancellationToken));
+		await AppendStampedAsync(streamId, batch, stamps, progress, () => _inner.AppendBatchAsync(batch, cancellationToken));
 	}
 
-	/// <summary>Runs the insert; its stamps are resolved whatever happens, committed only when it returned.</summary>
-	async Task AppendStampedAsync(Guid streamId, IReadOnlyList<Event> batch, Guid[] stamps, Func<Task> insert)
+	/// <summary>
+	/// Runs the insert; its stamps are resolved whatever happens, committed only when it returned. The append is marked as
+	/// stored before the listeners run: one that throws is the caller's to see, and the events are stored all the same.
+	/// </summary>
+	async Task AppendStampedAsync(Guid streamId, IReadOnlyList<Event> batch, Guid[] stamps, AppendProgress? progress, Func<Task> insert)
 	{
 		var committed = false;
 		try
 		{
 			await insert();
 			committed = true;
+			if (progress is not null)
+			{
+				progress.IsStored = true;
+			}
 		}
 		finally
 		{
-			_sequencer.Resolve(streamId, stamps, committed, () => TellCommitted(batch));
-		}
-	}
-
-	/// <summary>
-	/// Tells each listener of the stored events. One that throws is logged and not passed on: the events are stored, and the
-	/// writer told otherwise would take its write for lost and write it again.
-	/// </summary>
-	void TellCommitted(IReadOnlyList<Event> batch)
-	{
-		if (EventsCommitted is { } listeners)
-		{
-			foreach (var listener in listeners.GetInvocationList().Cast<Action<IEnumerable<Event>>>())
-			{
-				try
-				{
-					listener(batch);
-				}
-				catch (Exception ex)
-				{
-					// Tolerable: the append itself succeeded, which is all its caller is told; the listener's failure is on record.
-					EmergencyLog.Default.LogError(ex, "EventLog: an EventsCommitted listener threw; the events are stored.");
-				}
-			}
+			_sequencer.Resolve(streamId, stamps, committed, () => EventsCommitted?.Invoke(batch));
 		}
 	}
 

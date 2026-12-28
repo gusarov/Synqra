@@ -145,40 +145,34 @@ public class SharedBrowserLogTests : TestsStateManagement
 	}
 
 	/// <summary>
-	/// A listener of the log's stored events throws. The events are stored, so the submit succeeds and no failure is told: an app
-	/// told "not stored" would invite the edit again, and the log would hold it twice.
+	/// A listener of the log's stored events throws. Its exception reaches the submitter as it is, and no failure is told: the
+	/// events are stored, and an app told "not stored" would invite the edit again. A later catch-up does not apply them again.
 	/// </summary>
 	[Test]
-	public async Task Should_not_tell_a_stored_command_as_failed_when_a_listener_of_the_log_throws()
+	[Arguments(false)]
+	[Arguments(true)]
+	public async Task Should_not_tell_a_stored_command_as_failed_when_a_listener_of_the_log_throws(bool synchronous)
 	{
 		var store = (IObjectStore)await ServiceProvider.GetRequiredService<IProjectionProvider>().GetAsync(Guid.NewGuid());
 		var failures = CatchCommandFailures(store);
-		var told = 0;
 		var log = (ICommittedEventSource)ServiceProvider.GetRequiredService<IEventLog>();
-		log.EventsCommitted += _ => throw new NotSupportedException("a listener's own fault");
-		log.EventsCommitted += _ => told++;
+		var fault = new NotSupportedException("a listener's own fault");
+		Action<IEnumerable<Event>> faulty = _ => throw fault;
+		log.EventsCommitted += faulty;
 
-		await store.SubmitCommandAsync(AddNode(store, Guid.NewGuid()));
+		var thrown = await Assert.ThrowsAsync<NotSupportedException>(() => SubmitAsync(store, AddNode(store, Guid.NewGuid()), synchronous));
 
-		await Assert.That(Store.Count).IsGreaterThan(0).Because("the command's events are stored");
+		await Assert.That(thrown).IsSameReferenceAs(fault).Because("the listener's exception itself, not a copy and not a wrapper");
+		var stored = Store.Count;
+		await Assert.That(stored).IsGreaterThan(0).Because("the command's events are stored");
+		await Assert.That(failures.Count).IsEqualTo(0).Because("a stored command is not a failed one");
+
+		log.EventsCommitted -= faulty;
+		await SubmitAsync(store, AddNode(store, Guid.NewGuid()), synchronous);
+
 		await Assert.That(failures.Count).IsEqualTo(0);
-		await Assert.That(told).IsEqualTo(1).Because("the listeners after the one that threw are still told");
-	}
-
-	/// <summary>One listener of a failed command throws: the ones after it are told all the same.</summary>
-	[Test]
-	public async Task Should_tell_every_listener_of_a_failed_command_when_one_of_them_throws()
-	{
-		var store = (IObjectStore)await ServiceProvider.GetRequiredService<IProjectionProvider>().GetAsync(Guid.NewGuid());
-		((ICommandFailureSource)store).CommandFailed += _ => throw new NotSupportedException("a listener's own fault");
-		var failures = CatchCommandFailures(store); // added after the one that throws
-		var refusal = new IOException("the store is down");
-		Store.BeforeNextAppend = () => Task.FromException(refusal);
-
-		var thrown = await Assert.ThrowsAsync<IOException>(() => store.SubmitCommandAsync(AddNode(store, Guid.NewGuid())));
-
-		await Assert.That(thrown).IsSameReferenceAs(refusal);
-		await Assert.That(failures.Count).IsEqualTo(1);
+		await Assert.That(store.GetCollection<TestComponentNode>().Count()).IsEqualTo(2).Because("the first command's events are stepped over, not applied again");
+		await Assert.That(Store.Count).IsEqualTo(stored * 2).Because("nothing was written twice");
 	}
 
 	List<CommandFailure> CatchCommandFailures(IObjectStore store)

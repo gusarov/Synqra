@@ -524,11 +524,9 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 	public event Action<CommandFailure>? CommandFailed;
 
 	/// <summary>How far a submitted command got: what a failure left behind.</summary>
-	sealed class CommandProgress
+	sealed class CommandProgress : AppendProgress
 	{
 		public bool IsApplied { get; set; }
-
-		public bool IsStored { get; set; }
 	}
 
 	/// <summary>Tells the listeners of a command whose events are in no log; one that failed after they were stored is not told.</summary>
@@ -536,19 +534,14 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 	{
 		if (!progress.IsStored && CommandFailed is { } listeners)
 		{
-			var failure = new CommandFailure(command, exception, progress.IsApplied ? CommandFailureKind.AppliedNotStored : CommandFailureKind.NotApplied);
-			foreach (var listener in listeners.GetInvocationList().Cast<Action<CommandFailure>>())
+			try
 			{
-				try
-				{
-					listener(failure);
-				}
-				catch (Exception ex)
-				{
-					// Tolerable: the caller still gets the command's own exception, which a listener's must not replace, and the
-					// listeners after this one are still told.
-					EmergencyLog.Default.LogError(ex, "InMemoryProjection: a CommandFailed listener threw.");
-				}
+				listeners(new CommandFailure(command, exception, progress.IsApplied ? CommandFailureKind.AppliedNotStored : CommandFailureKind.NotApplied));
+			}
+			catch (Exception ex)
+			{
+				// Tolerable: the caller still gets the command's own exception, which a listener's must not replace.
+				EmergencyLog.Default.LogError(ex, "InMemoryProjection: a CommandFailed listener threw.");
 			}
 		}
 	}
@@ -684,13 +677,22 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 		}
 		else
 		{
-			await _eventStorage.AppendBatchAsync(commandHandlingContext.Events); // store event in storage and trigger replication
-			progress.IsStored = true;
-			// Another writer (a second browser tab, this host's replication) may have appended before these: jumping the
-			// cursor to them would skip that event for good. Catch up instead, stepping over our own (applied above).
-			foreach (var @event in commandHandlingContext.Events)
+			try
 			{
-				_ownAhead.Add(@event.EventId);
+				await StoreAsync(_eventStorage, commandHandlingContext.Events, progress); // store event in storage and trigger replication
+			}
+			finally
+			{
+				// Another writer (a second browser tab, this host's replication) may have appended before these: jumping the
+				// cursor to them would skip that event for good. Catch up instead, stepping over our own (applied above).
+				// Also when a listener of the log threw: the events are stored, and a later catch-up must not apply them again.
+				if (progress.IsStored)
+				{
+					foreach (var @event in commandHandlingContext.Events)
+					{
+						_ownAhead.Add(@event.EventId);
+					}
+				}
 			}
 			var log = _eventStorage;
 			await CatchUpAsync(after => log.ReadStreamAsync(StreamId, after));
@@ -700,6 +702,20 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 		if (commandHandlingContext.Events.Count > 0)
 		{
 			EventsCommitted?.Invoke(commandHandlingContext.Events);
+		}
+	}
+
+	/// <summary>Stores a command's events; <paramref name="progress"/> says so before any listener of the log hears of them.</summary>
+	async Task StoreAsync(IAppendStorage storage, IEnumerable<Event> events, CommandProgress progress)
+	{
+		if (storage is EventLog log)
+		{
+			await log.AppendBatchAsync(events, progress, default);
+		}
+		else
+		{
+			await storage.AppendBatchAsync(events);
+			progress.IsStored = true;
 		}
 	}
 

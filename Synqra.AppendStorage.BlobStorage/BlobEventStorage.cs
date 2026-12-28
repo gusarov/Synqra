@@ -262,7 +262,7 @@ public class BlobEventStorage : BlobAppendStorage<Event, (Guid Stream, Guid Sequ
 			catch (SbxDeserializationException ex)
 			{
 				// Tolerable: metadata is what its owner can do without (IMetadataStorage), and the next write replaces it.
-				EmergencyLog.Default.LogWarning(ex, $"event storage: the metadata record {path} cannot be read by this build; going on without it.");
+				EmergencyLog.Default.LogError(ex, $"event storage: the metadata record {path} cannot be read by this build; going on without it.");
 			}
 		}
 		return value;
