@@ -362,6 +362,10 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 			}
 			await AppendOutsideClearAsync(refills: false, () => AppendRunAsync(streamId, batch, progress, cancellationToken), cancellationToken);
 		}
+		else if (progress is not null)
+		{
+			progress.IsStored = true; // no events: nothing is left unstored
+		}
 	}
 
 	async Task AppendRunAsync(Guid streamId, IReadOnlyList<Event> batch, AppendProgress? progress, CancellationToken cancellationToken)
@@ -375,10 +379,7 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 		await AppendStampedAsync(streamId, batch, stamps, progress, () => _inner.AppendBatchAsync(batch, cancellationToken));
 	}
 
-	/// <summary>
-	/// Runs the insert; its stamps are resolved whatever happens, committed only when it returned. The append is marked as
-	/// stored before the listeners run: one that throws is the caller's to see, and the events are stored all the same.
-	/// </summary>
+	/// <summary>Runs the insert and marks the append stored before the listeners run; its stamps are resolved whatever happens, committed only when it returned.</summary>
 	async Task AppendStampedAsync(Guid streamId, IEnumerable<Event> batch, Guid[] stamps, AppendProgress? progress, Func<Task> insert)
 	{
 		var committed = false;

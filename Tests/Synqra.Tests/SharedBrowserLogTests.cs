@@ -144,10 +144,20 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(failures.Count).IsEqualTo(1);
 	}
 
-	/// <summary>
-	/// A listener of the log's stored events throws. Its exception reaches the submitter as it is, and no failure is told: the
-	/// events are stored, and an app told "not stored" would invite the edit again. A later catch-up does not apply them again.
-	/// </summary>
+	/// <summary>An append of no events is marked stored: a command that emitted none and failed later is not told as one whose events are in no log.</summary>
+	[Test]
+	public async Task Should_mark_an_append_of_no_events_as_stored()
+	{
+		var log = ServiceProvider.GetRequiredService<IEventLog>();
+		var progress = new AppendProgress();
+
+		await log.AppendBatchAsync([], progress, default);
+
+		await Assert.That(progress.IsStored).IsTrue();
+		await Assert.That(Store.Count).IsEqualTo(0);
+	}
+
+	/// <summary>A listener of the log's stored events throws: its exception reaches the submitter as it is, no failure is told, and a later catch-up does not apply the stored events again.</summary>
 	[Test]
 	[Arguments(false)]
 	[Arguments(true)]
