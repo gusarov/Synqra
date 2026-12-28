@@ -22,8 +22,8 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
   comes back only with the tests of `StreamSnapshotOwnWritesTests.cs` green, and with tests for:
   - a write made while the compaction's own snapshot is being cut, by this tab or by another one over the same log;
   - a compaction snapshot that cannot be read or stored: the records before it stay, and it is not asked for again on every reconnect;
-  - what a second snapshot in one log (two tabs opened together) does today, with no compaction. These fail now, so they have no
-    test yet: it repeats every facet a node may hold several of (two equal labels), and it brings back a node deleted before it;
+  - a second, newer snapshot in one log. It is folded over the first: what is held by the same id stays, so a node this client deleted
+    before the master heard of it comes back, and an entity it holds keeps its own data. (One no newer than the first adds nothing.)
   - an edit of the master's entity that is in the log before its only snapshot (one tab resyncs while another writes): the entity
     is not there yet when the edit is folded, so the resynced tab and every reload show the old value. It fails now too.
 - [ ] **A Force Resync over a store of several streams may be refused for nothing.** Another stream's events past its saved position
@@ -32,9 +32,11 @@ Deferred / known-improvement items. Prefer referencing an entry here over leavin
 - [ ] **Server log retention.** Nothing truncates the master's Mongo log. Snapshots make a cold client independent of
   history, so a retention policy (keep N days, or everything after the oldest watermark a client still resumes from) is now
   possible; decide it with the undo/audit needs of the command log.
-- [ ] **A stored snapshot a later build refuses.** `InMemoryProjection` steps over a `StreamSnapshotEvent` whose header it
-  cannot read (logged as an error), and the projection then lacks that state. Drop the local log and its replication state
-  instead, and fetch a fresh snapshot.
+- [ ] **A stored snapshot that cannot be read has no way back but a cleared log.** `InMemoryProjection` stops the load
+  (`SnapshotUnreadableException`) at a `StreamSnapshotEvent` a later build refuses, whose bytes are damaged, or that holds a record
+  it cannot take, and every load stops there again. The host has to offer clearing the local log, which fetches a fresh snapshot.
+- [ ] **A catch-up steps over an event the projection refuses.** `InMemoryProjection.CatchUpAsync` logs an `InvalidOperationException`
+  and goes on, so the projection silently differs from the log there. Only a snapshot stops the load.
 - [ ] **Outbox cap during a cold catch-up.** `ReplicationOutbox` cuts off a client 10,000 pushes behind, and that is most likely
   while its pushes are held for a snapshot: a busy stream and a slow link can fill the queue before the snapshot ends. The client
   reconnects still cold and asks again; after two cut-short snapshots it falls back to replay, so it ends, at the cost of two full

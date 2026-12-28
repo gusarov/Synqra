@@ -187,6 +187,85 @@ public class SnapshotFoldTests : TestsStateManagement
 		await Assert.That(projection.GetLastEventId(a)).IsEqualTo(rename.EventId);
 	}
 
+	/// <summary>Own writes land in the log before an awaited snapshot that already holds them: they are kept once, at the later version.</summary>
+	[Test]
+	public async Task Should_keep_what_it_holds_when_a_snapshot_repeats_it()
+	{
+		var stream = Guid.NewGuid();
+		var a = Guid.CreateVersion7();
+		var tag = Guid.CreateVersion7();
+		var start = DateTimeOffset.UtcNow;
+		var projection = CreateProjection(stream);
+		var ownTag = ComposeAdded(projection, stream, a, tag, new TestTaggingComponent { Tag = "tag" });
+		ownTag.EventId = Guid.CreateVersion7(start.AddSeconds(1));
+		var snapshot = ComposeSnapshot(stream,
+		[
+			new() { ComponentId = a, Version = Guid.CreateVersion7(start), Data = new TestComponentNode { Name = "a" } },
+			new() { ComponentId = tag, Owner = a, Data = new TestTaggingComponent { Tag = "tag" } },
+			new() { ComponentId = Guid.CreateVersion7(), Owner = a, Data = new TestTaggingComponent { Tag = "a peer's" } },
+		]);
+
+		await LoadAsync(projection, ComposeAdded(projection, stream, a, a, new TestComponentNode { Name = "a" }), ownTag, snapshot);
+
+		using var all = Assert.Multiple();
+		await Assert.That(projection.GetCollection<TestComponentNode>().Single().Components.OfType<TestTaggingComponent>().Select(x => x.Tag)).IsEquivalentTo(["tag", "a peer's"]);
+		await Assert.That(projection.GetLastEventId(a)).IsEqualTo(ownTag.EventId).Because("a snapshot never lowers a version");
+	}
+
+	/// <summary>A snapshot that failed halfway leaves its first records in the projection: the next load must not be handed that one.</summary>
+	[Test]
+	public async Task Should_load_afresh_after_a_snapshot_stopped_the_load_halfway()
+	{
+		var stream = Guid.NewGuid();
+		var a = Guid.CreateVersion7();
+		var refused = ComposeSnapshot(stream,
+		[
+			new() { ComponentId = a, Data = new TestComponentNode { Name = "half" } },
+			new() { ComponentId = Guid.CreateVersion7(), Owner = Guid.CreateVersion7(), Data = new TestTaggingComponent { Tag = "of an entity the snapshot lacks" } },
+		]);
+		var keeper = new ScriptedKeeper { Log = [refused] };
+		var provider = new InMemoryProjectionProvider(ServiceProvider.GetRequiredService<IProjectionFactory>(), keeper);
+
+		var stopped = await Assert.ThrowsAsync<Exception>(() => provider.GetAsync(stream));
+		keeper.Log = [ComposeSnapshot(stream, [new() { ComponentId = a, Data = new TestComponentNode { Name = "whole" } }])];
+		var loaded = (InMemoryProjection)await provider.GetAsync(stream);
+
+		await Assert.That(stopped!.InnerException).IsNotNull();
+		await Assert.That(loaded.GetCollection<TestComponentNode>().Select(x => x.Name)).IsEquivalentTo(["whole"]);
+		await Assert.That(keeper.Replays).IsEquivalentTo([true, true]).Because("the fresh projection replays history");
+	}
+
+	/// <summary>Folds the log it is given, so a test can change it between two loads.</summary>
+	sealed class ScriptedKeeper : IProjectionKeeper
+	{
+		public List<Event> Log { get; set; } = [];
+
+		public List<bool> Replays { get; } = [];
+
+		public Task MaintainAsync(IReplayProjection projection, bool isReplay = false, CancellationToken cancellationToken = default)
+		{
+			Replays.Add(isReplay);
+			return projection.CatchUpAsync(_ => Log.ToAsyncEnumerable(), isReplay, cancellationToken);
+		}
+	}
+
+	ComponentAddedEvent ComposeAdded(InMemoryProjection projection, Guid stream, Guid owner, Guid id, object data)
+	{
+		var type = projection.TypeMetadataProvider.GetTypeMetadata(typeof(TestComponentNode));
+		return new ComponentAddedEvent
+		{
+			EventId = Guid.CreateVersion7(),
+			CommandId = Guid.CreateVersion7(),
+			StreamId = stream,
+			TargetId = owner,
+			TargetTypeId = type.TypeId,
+			CollectionId = type.CollectionId,
+			ComponentTypeId = projection.TypeMetadataProvider.GetTypeMetadata(data.GetType()).TypeId,
+			ComponentId = id,
+			Data = data,
+		};
+	}
+
 	InMemoryProjection CreateProjection(Guid stream) => (InMemoryProjection)ServiceProvider.GetRequiredService<IProjectionFactory>().Create(stream);
 
 	/// <summary>Folds the events as a log's records, through the catch-up every page load runs.</summary>

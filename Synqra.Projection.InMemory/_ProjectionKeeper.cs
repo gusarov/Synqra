@@ -102,6 +102,13 @@ public sealed class InMemoryProjectionProvider : IProjectionProvider
 			entry.ColdLoaded = true;
 			return entry.Projection;
 		}
+		catch (SnapshotUnreadableException)
+		{
+			// It may hold the snapshot's first records only: never handed out, the next call loads afresh.
+			entry.Projection = null;
+			entry.ColdLoaded = false;
+			throw;
+		}
 		finally
 		{
 			entry.Gate.Release();

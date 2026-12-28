@@ -7,80 +7,109 @@ namespace Synqra;
 // Stream snapshots (plans/snapshot.md): a client folds the snapshot its log starts with; a master built on this projection cuts one.
 public partial class InMemoryProjection
 {
+	/// <summary>The stream position of the newest snapshot folded; empty when none was.</summary>
+	Guid _snapshotWatermark;
+
 	/// <summary>
 	/// Folds a stream snapshot the client keeps in its log: every record is added as its entity, facet or link, as a replay
 	/// (no activator runs), roots first, so a facet or a link always finds its owner. An entity's version is the one it had on
-	/// the master. A record this projection cannot take (a type it does not know, a vetoed facet, a chunk that does not decode) is
-	/// logged and stepped over by itself: the client is never sent the snapshot's state again, so one bad record must not cost it
-	/// the records after it.
+	/// the master. A record already held by its id stays as it is. A snapshot no newer than one already folded adds nothing and is
+	/// left out whole. One that cannot be read, or holds a record this projection cannot take, stops the load
+	/// (<see cref="SnapshotUnreadableException"/>): nothing is stepped over.
 	/// </summary>
 	public async Task VisitAsync(StreamSnapshotEvent ev, EventVisitorContext ctx)
 	{
-		var reader = new SnapshotChunkReader(new SnapshotSchema(_serializerFactory).CreateReader(ev.Header));
-		var owners = new Dictionary<Guid, (TypeMetadata Type, Guid Version)>();
-		var applied = 0L;
-		var skipped = 0L;
-		foreach (var chunk in ev.Chunks.OrderBy(x => x.Index))
+		var records = ReadRecords(ev); // all of them first: a snapshot that cannot be read changes nothing, and stops the load even when superseded
+		if (_snapshotWatermark != default && ev.Header.Watermark.CompareBigEndian(_snapshotWatermark) <= 0)
 		{
-			List<SnapshotRecord> records;
-			try
-			{
-				records = reader.Read(chunk);
-			}
-			catch (Exception ex)
-			{
-				EmergencyLog.Default.LogError(ex, $"InMemoryProjection: chunk {chunk.Index} of snapshot {ev.Header.SnapshotId} of stream {StreamId} does not decode; its {chunk.Count} records are stepped over.");
-				records = [];
-				skipped += chunk.Count;
-			}
+			EmergencyLog.Default.LogWarning($"InMemoryProjection: snapshot {ev.Header.SnapshotId} of stream {StreamId} at {ev.Header.Watermark} is superseded by the one folded at {_snapshotWatermark}; its {records.Count} records add nothing.");
+		}
+		else
+		{
+			var owners = new Dictionary<Guid, (TypeMetadata Type, Guid Version)>();
+			var held = 0L;
 			foreach (var record in records)
 			{
-				if (await TryApplyRecordAsync(ev, record, owners))
+				if (IsHeld(record))
 				{
-					applied++;
+					held++;
 				}
-				else
-				{
-					skipped++;
-				}
+				await ApplyRecordAsync(ev, record, owners);
 			}
+			_snapshotWatermark = ev.Header.Watermark;
+			EmergencyLog.Default.Stage($"projection {StreamId}: snapshot at {ev.Header.Watermark} applied, {records.Count} records, {owners.Count} entities, {held} held already");
 		}
-		EmergencyLog.Default.Stage($"projection {StreamId}: snapshot at {ev.Header.Watermark} applied, {applied} records, {owners.Count} entities, {skipped} stepped over");
 	}
 
-	/// <summary>One record of a snapshot, applied in place: not through AcceptAsync, since the records are not events of the log and only the snapshot moves the cursor.</summary>
-	async Task<bool> TryApplyRecordAsync(StreamSnapshotEvent ev, SnapshotRecord record, Dictionary<Guid, (TypeMetadata Type, Guid Version)> owners)
+	/// <summary>Every record of the snapshot, decoded with the reader its header describes.</summary>
+	List<SnapshotRecord> ReadRecords(StreamSnapshotEvent ev)
 	{
-		var applied = false;
+		SnapshotChunkReader reader;
+		try
+		{
+			reader = new SnapshotChunkReader(new SnapshotSchema(_serializerFactory).CreateReader(ev.Header));
+		}
+		catch (Exception ex) // any type: the catch-up steps over an InvalidOperationException, which a refused header is
+		{
+			throw new SnapshotUnreadableException($"The header of snapshot {ev.Header.SnapshotId} of stream {StreamId} could not be read; the load stops.", ex);
+		}
+		var records = new List<SnapshotRecord>();
+		foreach (var chunk in ev.Chunks.OrderBy(x => x.Index))
+		{
+			try
+			{
+				records.AddRange(reader.Read(chunk));
+			}
+			catch (Exception ex) // any type: damaged bytes fail anywhere in the decoder
+			{
+				throw new SnapshotUnreadableException($"Chunk {chunk.Index} ({chunk.Count} records) of snapshot {ev.Header.SnapshotId} of stream {StreamId} could not be read; the load stops.", ex);
+			}
+		}
+		return records;
+	}
+
+	/// <summary>Whether the projection already has this very record: the same id, and for a facet or a link on the same entity.</summary>
+	bool IsHeld(SnapshotRecord record)
+		=> record.IsRoot
+			? TryGetModel(record.ComponentId, out _)
+			: _componentOwners.TryGetValue(record.ComponentId, out var owner) && owner == record.Owner;
+
+	/// <summary>One record of a snapshot, applied in place: not through AcceptAsync, since the records are not events of the log and only the snapshot moves the cursor.</summary>
+	async Task ApplyRecordAsync(StreamSnapshotEvent ev, SnapshotRecord record, Dictionary<Guid, (TypeMetadata Type, Guid Version)> owners)
+	{
 		try
 		{
 			var type = TypeMetadataProvider.GetTypeMetadata(record.Data.GetType());
-			(TypeMetadata Type, Guid Version) owner = record.IsRoot
-				? (type, record.Version ?? ev.EventId)
-				: owners.TryGetValue(record.Owner!.Value, out var known) ? known : throw new InvalidOperationException("its owner is not in the snapshot");
-			await VisitAsync(new ComponentAddedEvent
-			{
-				EventId = owner.Version,
-				CommandId = ev.CommandId,
-				StreamId = StreamId,
-				TargetId = record.Owner ?? record.ComponentId,
-				TargetTypeId = owner.Type.TypeId,
-				CollectionId = owner.Type.CollectionId,
-				ComponentTypeId = type.TypeId,
-				ComponentId = record.ComponentId,
-				Data = record.Data,
-			}, new EventVisitorContext { IsReplay = true, });
 			if (record.IsRoot)
 			{
-				owners[record.ComponentId] = owner; // only an entity that landed owns facets and links
+				var version = record.Version ?? ev.EventId;
+				var current = GetLastEventId(record.ComponentId);
+				owners[record.ComponentId] = (type, current.CompareBigEndian(version) > 0 ? current : version); // a snapshot never lowers a version
 			}
-			applied = true;
+			if (!owners.TryGetValue(record.Owner ?? record.ComponentId, out var owner))
+			{
+				throw new InvalidOperationException("Its owner is not in the snapshot.");
+			}
+			if (record.IsRoot || !IsHeld(record)) // a held root keeps its data and only takes the version
+			{
+				await VisitAsync(new ComponentAddedEvent
+				{
+					EventId = owner.Version,
+					CommandId = ev.CommandId,
+					StreamId = StreamId,
+					TargetId = record.Owner ?? record.ComponentId,
+					TargetTypeId = owner.Type.TypeId,
+					CollectionId = owner.Type.CollectionId,
+					ComponentTypeId = type.TypeId,
+					ComponentId = record.ComponentId,
+					Data = record.Data,
+				}, new EventVisitorContext { IsReplay = true, });
+			}
 		}
-		catch (Exception ex)
+		catch (Exception ex) // any type: the catch-up steps over an InvalidOperationException, which most refusals are
 		{
-			EmergencyLog.Default.LogError(ex, $"InMemoryProjection: snapshot {ev.Header.SnapshotId} of stream {StreamId} holds {record}, which this projection cannot take; stepped over.");
+			throw new SnapshotUnreadableException($"Snapshot {ev.Header.SnapshotId} of stream {StreamId} holds {record}, which this projection cannot take; the load stops.", ex);
 		}
-		return applied;
 	}
 
 	/// <summary>
