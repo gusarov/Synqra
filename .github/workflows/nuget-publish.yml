@@ -1,0 +1,78 @@
+name: Publish NuGet from Azure build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Download and validate without publishing
+        type: boolean
+        default: true
+      build_id:
+        description: Optional Azure build ID for this exact main commit
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: nuget-release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # Required even while Azure DevOps still allows anonymous access.
+      # ADO_ACCESS_TOKEN is always short-lived and never stored in GitHub.
+      - name: Azure Entra OIDC login
+        uses: Azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
+        with:
+          client-id: ${{ vars.ADO_OIDC_CLIENT_ID }}
+          tenant-id: ${{ vars.ADO_OIDC_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Download and validate the exact Azure build
+        env:
+          BUILD_ID: ${{ inputs.build_id }}
+        run: |
+          set -euo pipefail
+          ADO_ACCESS_TOKEN=$(az account get-access-token --resource 499b84ac-1321-427f-aa17-267ca6975798 --query accessToken -o tsv)
+          test -n "$ADO_ACCESS_TOKEN"
+          echo "::add-mask::$ADO_ACCESS_TOKEN"
+          export ADO_ACCESS_TOKEN
+          args=(--sha "$GITHUB_SHA" --output "$RUNNER_TEMP/synqra-nupkg")
+          if [[ -n "$BUILD_ID" ]]; then
+            args+=(--build-id "$BUILD_ID")
+          fi
+          python3 scripts/fetch-azure-nuget.py "${args[@]}"
+
+      - name: Dry run / publishing not yet enabled
+        if: vars.NUGET_TRUSTED_PUBLISH_ENABLED != 'true' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)
+        run: echo "Package validation completed; no packages published."
+
+      - name: NuGet OIDC login
+        if: vars.NUGET_TRUSTED_PUBLISH_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
+        id: login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1
+        with:
+          user: xkip
+
+      - name: Publish the validated packages
+        if: vars.NUGET_TRUSTED_PUBLISH_ENABLED == 'true' && (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+        run: |
+          set -euo pipefail
+          for package in "$RUNNER_TEMP"/synqra-nupkg/*.nupkg; do
+            dotnet nuget push "$package" --api-key "$NUGET_API_KEY" \
+              --source https://api.nuget.org/v3/index.json --skip-duplicate
+          done
