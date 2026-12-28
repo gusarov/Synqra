@@ -338,8 +338,11 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 	public Task AppendBatchAsync(IEnumerable<Event> items, CancellationToken cancellationToken = default)
 		=> AppendBatchAsync(items, null, cancellationToken);
 
+	Task IEventLog.AppendBatchAsync(IEnumerable<Event> items, AppendProgress progress, CancellationToken cancellationToken)
+		=> AppendBatchAsync(items, progress, cancellationToken);
+
 	/// <summary>Appends, and marks <paramref name="progress"/> as stored before any listener hears of the events.</summary>
-	internal async Task AppendBatchAsync(IEnumerable<Event> items, AppendProgress? progress, CancellationToken cancellationToken)
+	async Task AppendBatchAsync(IEnumerable<Event> items, AppendProgress? progress, CancellationToken cancellationToken)
 	{
 		var batch = items as IReadOnlyList<Event> ?? items.ToArray(); // stamped before and resolved after the insert: two passes
 		if (batch.Count == 1)
@@ -376,7 +379,7 @@ public abstract class EventLog : IEventLog, ICommittedEventSource, IEventWaterma
 	/// Runs the insert; its stamps are resolved whatever happens, committed only when it returned. The append is marked as
 	/// stored before the listeners run: one that throws is the caller's to see, and the events are stored all the same.
 	/// </summary>
-	async Task AppendStampedAsync(Guid streamId, IReadOnlyList<Event> batch, Guid[] stamps, AppendProgress? progress, Func<Task> insert)
+	async Task AppendStampedAsync(Guid streamId, IEnumerable<Event> batch, Guid[] stamps, AppendProgress? progress, Func<Task> insert)
 	{
 		var committed = false;
 		try

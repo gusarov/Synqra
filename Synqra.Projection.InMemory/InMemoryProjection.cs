@@ -679,7 +679,7 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 		{
 			try
 			{
-				await StoreAsync(_eventStorage, commandHandlingContext.Events, progress); // store event in storage and trigger replication
+				await _eventStorage.AppendBatchAsync(commandHandlingContext.Events, progress, default); // stored, and progress says so before any listener of the log hears of them
 			}
 			finally
 			{
@@ -702,20 +702,6 @@ public partial class InMemoryProjection : IObjectStore, IProjection, ICommandVis
 		if (commandHandlingContext.Events.Count > 0)
 		{
 			EventsCommitted?.Invoke(commandHandlingContext.Events);
-		}
-	}
-
-	/// <summary>Stores a command's events; <paramref name="progress"/> says so before any listener of the log hears of them.</summary>
-	async Task StoreAsync(IAppendStorage storage, IEnumerable<Event> events, CommandProgress progress)
-	{
-		if (storage is EventLog log)
-		{
-			await log.AppendBatchAsync(events, progress, default);
-		}
-		else
-		{
-			await storage.AppendBatchAsync(events);
-			progress.IsStored = true;
 		}
 	}
 

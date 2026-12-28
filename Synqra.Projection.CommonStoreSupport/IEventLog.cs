@@ -26,6 +26,16 @@ public interface IEventLog : IAppendStorage<Event, (Guid Stream, Guid Sequence)>
 		}
 	}
 
+	/// <summary>
+	/// Appends, and marks <paramref name="progress"/> as stored before any listener of the log hears of the events. This default
+	/// knows of no listeners: it marks once the append returned.
+	/// </summary>
+	internal async Task AppendBatchAsync(IEnumerable<Event> items, AppendProgress progress, CancellationToken cancellationToken)
+	{
+		await AppendBatchAsync(items, cancellationToken);
+		progress.IsStored = true;
+	}
+
 	/// <summary>One object's events in its stream, strictly after <paramref name="after"/>, in log order; this default reads the whole stream.</summary>
 	async IAsyncEnumerable<Event> ReadTargetAsync(Guid streamId, Guid targetId, Guid after = default, [EnumeratorCancellation] CancellationToken cancellationToken = default)
 	{
