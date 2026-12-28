@@ -673,10 +673,13 @@ function openCore(databaseName, objectStoreName, version) {
             };
         }
         catch (error) {
-            if (openDatabases.get(databaseName) === opening) {
-                openDatabases.delete(databaseName);
-            }
-            reject(error);
+            reject(error); // indexedDB.open itself threw: `opening` is not assigned yet, so it is dropped from the cache below
+        }
+    });
+    // Whatever failed the open, it is not kept: the next call opens again. The callers still get the rejection itself.
+    opening.catch(() => {
+        if (openDatabases.get(databaseName) === opening) {
+            openDatabases.delete(databaseName);
         }
     });
     return opening;

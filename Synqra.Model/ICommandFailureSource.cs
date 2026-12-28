@@ -9,6 +9,8 @@ public interface ICommandFailureSource
 	/// <summary>
 	/// Raised once per failed command, before the submit's own task fails, on the thread the submit failed on. The synchronous
 	/// write path (generated setters, collection Add, links) cannot wait in a browser: there this is the only word of the failure.
+	/// A listener runs while the failed submit may still hold the store's write gate (a command submitted from inside another): it
+	/// must not wait for another submit to the same store.
 	/// </summary>
 	event Action<CommandFailure>? CommandFailed;
 }

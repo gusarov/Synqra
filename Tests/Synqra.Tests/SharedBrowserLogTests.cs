@@ -144,6 +144,47 @@ public class SharedBrowserLogTests : TestsStateManagement
 		await Assert.That(failures.Count).IsEqualTo(1);
 	}
 
+	/// <summary>An append of no events is marked stored: a command that emitted none and failed later is not told as one whose events are in no log.</summary>
+	[Test]
+	public async Task Should_mark_an_append_of_no_events_as_stored()
+	{
+		var log = ServiceProvider.GetRequiredService<IEventLog>();
+		var progress = new AppendProgress();
+
+		await log.AppendBatchAsync([], progress, default);
+
+		await Assert.That(progress.IsStored).IsTrue();
+		await Assert.That(Store.Count).IsEqualTo(0);
+	}
+
+	/// <summary>A listener of the log's stored events throws: its exception reaches the submitter as it is, no failure is told, and a later catch-up does not apply the stored events again.</summary>
+	[Test]
+	[Arguments(false)]
+	[Arguments(true)]
+	public async Task Should_not_tell_a_stored_command_as_failed_when_a_listener_of_the_log_throws(bool synchronous)
+	{
+		var store = (IObjectStore)await ServiceProvider.GetRequiredService<IProjectionProvider>().GetAsync(Guid.NewGuid());
+		var failures = CatchCommandFailures(store);
+		var log = (ICommittedEventSource)ServiceProvider.GetRequiredService<IEventLog>();
+		var fault = new NotSupportedException("a listener's own fault");
+		Action<IEnumerable<Event>> faulty = _ => throw fault;
+		log.EventsCommitted += faulty;
+
+		var thrown = await Assert.ThrowsAsync<NotSupportedException>(() => SubmitAsync(store, AddNode(store, Guid.NewGuid()), synchronous));
+
+		await Assert.That(thrown).IsSameReferenceAs(fault).Because("the listener's exception itself, not a copy and not a wrapper");
+		var stored = Store.Count;
+		await Assert.That(stored).IsGreaterThan(0).Because("the command's events are stored");
+		await Assert.That(failures.Count).IsEqualTo(0).Because("a stored command is not a failed one");
+
+		log.EventsCommitted -= faulty;
+		await SubmitAsync(store, AddNode(store, Guid.NewGuid()), synchronous);
+
+		await Assert.That(failures.Count).IsEqualTo(0);
+		await Assert.That(store.GetCollection<TestComponentNode>().Count()).IsEqualTo(2).Because("the first command's events are stepped over, not applied again");
+		await Assert.That(Store.Count).IsEqualTo(stored * 2).Because("nothing was written twice");
+	}
+
 	List<CommandFailure> CatchCommandFailures(IObjectStore store)
 	{
 		var failures = new List<CommandFailure>();

@@ -1,6 +1,7 @@
 #if NET10_0_OR_GREATER
 using System.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Synqra.AppendStorage;
 using Synqra.AppendStorage.BlobStorage;
@@ -134,6 +135,58 @@ internal class MetadataReplicationStateSyncronizationTests : BaseTest
 		await Assert.That(await states.LoadAsync(streamId)).IsNull();
 		await states.SaveAsync(streamId, CreateKnownState());
 		await ExpectKnownStateAsync(await states.LoadAsync(streamId));
+	}
+
+	/// <summary>A saved state this build cannot read is logged as an error, and the run goes on without it: it syncs from the start.</summary>
+	[Test]
+	public async Task A_state_that_cannot_be_read_is_logged_as_an_error_and_the_run_goes_on()
+	{
+		var streamId = Guid.NewGuid();
+		var master = new SynqraTestNode(streamId, builder => { }, masterHost: true, useRealEndpoint: true);
+		await master.Started;
+		master.StoreContext.GetCollection<SampleTaskModel>().Add(new SampleTaskModel { Subject = "on the master" });
+		var tab = new SharedBrowserLogTests.SharedTailStore().OpenTab();
+		await OpenStates(tab).SaveAsync(streamId, CreateKnownState());
+		var path = $".replication/{streamId:N}";
+		var record = (await tab.ReadMetadataAsync(path))!;
+		var at = record.AsSpan(4); // the version, as in A_state_that_cannot_be_read_is_left_out: a newer build's
+		System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(at, System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(at) + 1);
+		record = [.. record, .. new byte[16]];
+		await tab.WriteMetadataAsync(path, record);
+		var entries = new CapturedEntries();
+		EmergencyLog.Default.ForwardTo(entries);
+		try
+		{
+			var client = await StartClientAsync(master, streamId, tab);
+
+			await WaitUntilAsync(() => SubjectsOf(client).Contains("on the master"), "the client syncs without the state");
+			var told = entries.Taken.Where(x => x.Text.Contains(path)).ToList();
+			await Assert.That(told.Count).IsGreaterThan(0);
+			await Assert.That(told.All(x => x.Level == LogLevel.Error)).IsTrue();
+		}
+		finally
+		{
+			EmergencyLog.Default.ForwardTo(null);
+		}
+	}
+
+	/// <summary>Keeps what the emergency log forwards.</summary>
+	sealed class CapturedEntries : ILoggerProvider, ILogger
+	{
+		public System.Collections.Concurrent.ConcurrentQueue<(LogLevel Level, string Text)> Taken { get; } = new();
+
+		public ILogger CreateLogger(string categoryName) => this;
+
+		public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+		public bool IsEnabled(LogLevel logLevel) => true;
+
+		public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+			=> Taken.Enqueue((logLevel, formatter(state, exception)));
+
+		public void Dispose()
+		{
+		}
 	}
 
 	/// <summary>The same store over a log that holds no blobs at all: the state is kept as it was saved, and is no event of the log.</summary>
