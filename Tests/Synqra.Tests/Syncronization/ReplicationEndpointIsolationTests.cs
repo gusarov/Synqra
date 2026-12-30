@@ -185,25 +185,18 @@ internal class ReplicationEndpointIsolationTests : BaseTest
 			}, new ArraySegment<byte>(new byte[EventReplicationService.DefaultFrameSize]));
 			await socket.SendAsync(envelope, System.Net.WebSockets.WebSocketMessageType.Binary, true, CancellationToken.None);
 
-			// Read to the close, or until the master has been quiet for the grace: what it answered is in the frames.
+			// Read to the close; a master that never closes ends the test by the grace's cancellation.
 			var accepted = 0;
 			var frames = 0;
 			var buffer = new byte[EventReplicationService.DefaultFrameSize];
 			using var quiet = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-			try
+			while (socket.State == System.Net.WebSockets.WebSocketState.Open)
 			{
-				while (socket.State == System.Net.WebSockets.WebSocketState.Open)
+				var received = await socket.ReceiveAsync(buffer, quiet.Token);
+				if (received.MessageType == System.Net.WebSockets.WebSocketMessageType.Binary && frames++ > 0 && serializer.Deserialize<TransportOperation>(buffer.AsSpan(0, received.Count)) is EventAccepted)
 				{
-					var received = await socket.ReceiveAsync(buffer, quiet.Token);
-					if (received.MessageType == System.Net.WebSockets.WebSocketMessageType.Binary && frames++ > 0 && serializer.Deserialize<TransportOperation>(buffer.AsSpan(0, received.Count)) is EventAccepted)
-					{
-						accepted++;
-					}
+					accepted++;
 				}
-			}
-			catch (OperationCanceledException)
-			{
-				// never closed: the assertions below say so
 			}
 
 			await Assert.That(socket.CloseStatus).IsEqualTo(System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);

@@ -1057,19 +1057,22 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 	}
 
 	// Ends the run for good: nothing more is applied or sent and no connection is opened again; the host reloads onto the master's build.
-	void Halt(string reason, Exception? cause)
+	void Halt(string reason, Exception? cause, string remedy = "a reload onto the master's build is required")
 	{
 		_halted = true;
 		EmergencyLog.Default.LogWarning(cause, $"EventReplicationService: halted, {reason}.");
-		RequireReload(reason);
+		RequireReload(reason, remedy);
 	}
 
-	void RequireReload(string reason)
+	// A master that serves this connection as another stream: a build changes nothing there, the host starts over as whoever the master takes it for.
+	string StartOver => "the host must start over: the master serves this connection as another stream";
+
+	void RequireReload(string reason, string remedy = "a reload onto the master's build is required")
 	{
 		if (!_reloadRequired)
 		{
 			_reloadRequired = true;
-			EmergencyLog.Default.LogWarning($"EventReplicationService: a reload onto the master's build is required: {reason}.");
+			EmergencyLog.Default.LogWarning($"EventReplicationService: {remedy}: {reason}.");
 			StatusChanged?.Invoke();
 		}
 	}
@@ -1163,7 +1166,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		var confirmed = !NamesStream || state.Streams.Contains(NamedStream);
 		if (!confirmed)
 		{
-			Halt($"the master did not subscribe this connection to stream {NamedStream}, which its HELLO named: it serves this connection as another stream", null);
+			Halt($"the master did not subscribe this connection to stream {NamedStream}, which its HELLO named", null, StartOver);
 		}
 		return confirmed;
 	}
@@ -1175,7 +1178,7 @@ public class EventReplicationService : BackgroundService, IEventReplicationServi
 		{
 			if (NamesStream)
 			{
-				Halt($"the master refused stream {NamedStream}, which this connection's HELLO named ({connection.CloseStatusDescription})", null);
+				Halt($"the master refused stream {NamedStream}, which this connection's HELLO named ({connection.CloseStatusDescription})", null, StartOver);
 			}
 			else if (_helloNamedStream)
 			{
