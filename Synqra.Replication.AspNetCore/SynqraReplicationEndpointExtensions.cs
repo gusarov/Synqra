@@ -425,6 +425,29 @@ public static class SynqraReplicationEndpointExtensions
 				return store;
 			}
 
+			// The client believes it writes to the stream it named: its events are not read, so none is stored under this connection's own.
+			async Task RefuseAsync(Guid namedStream)
+			{
+				logger?.LogWarning("Synqra replication: a connection scoped to stream {Stream} named stream {Named} in its HELLO, which it may not read; closed.", connectionStream, namedStream);
+				using var closing = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
+				closing.CancelAfter(TimeSpan.FromSeconds(5));
+				try
+				{
+					// The whole handshake: what the client already sent is read and dropped, so the close reaches it and not a reset.
+					await socket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "the connection may not read the stream its HELLO names", closing.Token);
+				}
+				catch (OperationCanceledException ex)
+				{
+					// Tolerable: the client did not answer the close in time; no event of it was read, and the connection ends with this request.
+					logger?.LogInformation(ex, "Synqra replication: the refused connection scoped to stream {Stream} did not answer the close.", connectionStream);
+				}
+				catch (WebSocketException ex)
+				{
+					// Tolerable: the client left before the close completed; no event of it was read, and the connection ends with this request.
+					logger?.LogInformation(ex, "Synqra replication: the refused connection scoped to stream {Stream} left before the close completed.", connectionStream);
+				}
+			}
+
 			#region HELLO — from client
 			// 8 bytes magic + 16 bytes the client's own "last event id it already received from a
 			// server" cursor (Guid.Empty means "never synced, send me everything") — see
@@ -452,6 +475,7 @@ public static class SynqraReplicationEndpointExtensions
 			// mutated live by Subscribe/Unsubscribe frames. Only ever touched under broadcastGate, so
 			// the broadcast loop's reads never race a subscription change.
 			var active = new HashSet<Guid>();
+			Guid? refusedStream = null;
 			switch (helloKind)
 			{
 				case ReplicationHelloKind.NoAutoSubscription:
@@ -471,10 +495,15 @@ public static class SynqraReplicationEndpointExtensions
 					var helloTarget = new Guid(helloBytes.AsSpan(25, 16));
 					// Authorize against the ceiling — an unscoped host (no connectionStream) admits any
 					// stream; a scoped host admits only streams in the grantable set. A rejected target
-					// simply leaves the active set empty; the ack below reveals what actually took.
+					// ends the connection (RefuseUngrantedHelloStream); with that off it leaves the active
+					// set empty, and the ack below reveals what actually took.
 					if (connectionStream is null || grantable.Contains(helloTarget))
 					{
 						active.Add(helloTarget);
+					}
+					else if ((ctx.RequestServices.GetService<IOptions<SynqraReplicationEndpointOptions>>()?.Value ?? new SynqraReplicationEndpointOptions()).RefuseUngrantedHelloStream)
+					{
+						refusedStream = helloTarget;
 					}
 					break;
 				default:
@@ -482,6 +511,12 @@ public static class SynqraReplicationEndpointExtensions
 			}
 			#endregion
 
+			if (refusedStream is Guid namedStream)
+			{
+				await RefuseAsync(namedStream);
+			}
+			else
+			{ // the served connection; its body keeps its indent, as the try's below does
 			#region HELLO — to client, then the catch-up: the snapshots, and the backlog since clientCursor
 			// The socket is registered for pushes BEFORE anything is read for it, with its pushes held: an event committed after a read is
 			// either in that read or in this socket's outbox, and the outbox writes it only after the catch-up, so a push never overtakes
@@ -794,6 +829,7 @@ public static class SynqraReplicationEndpointExtensions
 				outbox.Complete();
 				await pump;
 			}
+			} // the served connection
 		});
 
 		return app;

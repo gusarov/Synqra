@@ -131,6 +131,9 @@ internal class SynqraTestNode
 
 	public ushort Port { get; set; }
 
+	/// <summary>The stream a real-endpoint master's host scopes this client's connection to; its own when null.</summary>
+	public Guid? ScopedTo { get; init; }
+
 	/// <summary>A client's HELLO kind; the default subscribes to its own stream as the server's default.</summary>
 	public ReplicationHelloKind HelloKind { get; init; } = ReplicationHelloKind.UserDefaultMainStream;
 
@@ -765,7 +768,7 @@ internal class SynqraTestNode
 		public override TimeSpan ConnectTimeout => _node.ConnectTimeout ?? base.ConnectTimeout;
 		public override int ReceivedRunLimit => _node.ReceivedRunLimit ?? base.ReceivedRunLimit;
 		// The master binds 127.0.0.1 only: "localhost" tries ::1 first, and on Windows each refused attempt costs about 2 s.
-		public override string? Endpoint => $"ws://127.0.0.1:{_node.Port}/api/synqra/ws?stream={_node.StreamId:D}";
+		public override string? Endpoint => $"ws://127.0.0.1:{_node.Port}/api/synqra/ws?stream={_node.ScopedTo ?? _node.StreamId:D}";
 	}
 
 }

@@ -148,6 +148,68 @@ internal class ReplicationEndpointIsolationTests : BaseTest
 		await Assert.That(nodeB.StoreContext.GetCollection<SampleTaskModel>()).HasCount(0);
 	}
 
+	/// <summary>A connection scoped to one stream whose HELLO names another is closed before any of its events is read: they are not stored under the stream it is scoped to.</summary>
+	[Test]
+	public async Task Should_close_the_connection_when_the_hello_names_a_stream_it_may_not_read()
+	{
+		var streamA = Guid.NewGuid();
+		var streamB = Guid.NewGuid();
+		var master = new SynqraTestNode(Guid.NewGuid(), builder => { }, masterHost: true, useRealEndpoint: true);
+		await master.Started;
+		try
+		{
+			var serializer = master.Host.Services.GetRequiredService<INetworkSerializationService>();
+			var metadata = master.Host.Services.GetRequiredService<ITypeMetadataProvider>().GetTypeMetadata(typeof(SampleTaskModel));
+			var id = Guid.CreateVersion7();
+			using var socket = new System.Net.WebSockets.ClientWebSocket();
+			await socket.ConnectAsync(new Uri($"ws://127.0.0.1:{master.Port}/api/synqra/ws?stream={streamB:D}"), CancellationToken.None);
+			var hello = new byte[41];
+			BitConverter.TryWriteBytes(hello, serializer.Magic);
+			hello[24] = (byte)ReplicationHelloKind.SubscribeTo;
+			streamA.TryWriteBytes(hello.AsSpan(25, 16));
+			await socket.SendAsync(hello, System.Net.WebSockets.WebSocketMessageType.Binary, true, CancellationToken.None);
+			var envelope = serializer.Serialize<TransportOperation>(new EventEnvelope
+			{
+				Event = new ComponentAddedEvent
+				{
+					StreamId = streamA,
+					EventId = Guid.CreateVersion7(),
+					CommandId = Guid.CreateVersion7(),
+					TargetTypeId = metadata.TypeId,
+					CollectionId = metadata.GetCollectionId(""),
+					TargetId = id,
+					ComponentTypeId = metadata.TypeId,
+					ComponentId = id,
+					Data = new SampleTaskModel { Subject = "written under stream A" },
+				},
+			}, new ArraySegment<byte>(new byte[EventReplicationService.DefaultFrameSize]));
+			await socket.SendAsync(envelope, System.Net.WebSockets.WebSocketMessageType.Binary, true, CancellationToken.None);
+
+			// Read to the close; a master that never closes ends the test by the grace's cancellation.
+			var accepted = 0;
+			var frames = 0;
+			var buffer = new byte[EventReplicationService.DefaultFrameSize];
+			using var quiet = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+			while (socket.State == System.Net.WebSockets.WebSocketState.Open)
+			{
+				var received = await socket.ReceiveAsync(buffer, quiet.Token);
+				if (received.MessageType == System.Net.WebSockets.WebSocketMessageType.Binary && frames++ > 0 && serializer.Deserialize<TransportOperation>(buffer.AsSpan(0, received.Count)) is EventAccepted)
+				{
+					accepted++;
+				}
+			}
+
+			await Assert.That(socket.CloseStatus).IsEqualTo(System.Net.WebSockets.WebSocketCloseStatus.PolicyViolation);
+			await Assert.That(accepted).IsEqualTo(0).Because("no event of the refused connection is acknowledged");
+			await Assert.That(await MasterHasAnyEventAsync(master)).IsFalse().Because("no event of the refused connection is stored");
+		}
+		finally
+		{
+			await master.Host.StopAsync();
+			await master.Host.DisposeAsync();
+		}
+	}
+
 	static async Task<bool> MasterHasAnyEventAsync(SynqraTestNode master)
 	{
 		await foreach (var _ in master.Events.GetAllAsync())
